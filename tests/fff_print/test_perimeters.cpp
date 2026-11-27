@@ -1727,3 +1727,206 @@ TEST_CASE("Changing the brim updates the wall order of the first layer", "[Perim
     REQUIRE(before != fresh);
     CHECK(after == fresh);
 }
+
+namespace {
+
+struct StaggerLayerStats {
+    size_t  external_paths     = 0;
+    size_t  external_staggered = 0;
+    size_t  inner_staggered    = 0;
+    size_t  inner_flat         = 0;
+    bool    all_shifts_half_h  = true;
+    coord_t first_bad_z        = -1;
+};
+
+StaggerLayerStats collect_stagger_stats(const Layer &layer, coord_t expected_z_shift)
+{
+    StaggerLayerStats stats;
+    auto visit_path = [&](const ExtrusionPath &path) {
+        if (path.role() == erExternalPerimeter) {
+            ++stats.external_paths;
+            if (path.is_staggered || path.z_contoured)
+                ++stats.external_staggered;
+        } else if (path.role() == erPerimeter) {
+            if (path.is_staggered) {
+                ++stats.inner_staggered;
+                if (!path.z_contoured)
+                    stats.all_shifts_half_h = false;
+                for (const Point3 &pt : path.polyline.points)
+                    if (pt.z() != expected_z_shift) {
+                        stats.all_shifts_half_h = false;
+                        if (stats.first_bad_z == -1)
+                            stats.first_bad_z = pt.z();
+                    }
+            } else {
+                ++stats.inner_flat;
+            }
+        }
+    };
+
+    for (const LayerRegion *region : layer.regions()) {
+        for (const ExtrusionEntity *entity : region->perimeters.flatten().entities) {
+            if (const auto *path = dynamic_cast<const ExtrusionPath *>(entity)) {
+                visit_path(*path);
+            } else if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(entity)) {
+                for (const ExtrusionPath &p : loop->paths)
+                    visit_path(p);
+            } else if (const auto *mp = dynamic_cast<const ExtrusionMultiPath *>(entity)) {
+                for (const ExtrusionPath &p : mp->paths)
+                    visit_path(p);
+            }
+        }
+    }
+    return stats;
+}
+
+} // namespace
+
+TEST_CASE("stagger_perimeters raises alternating inner walls and preserves outer walls and top layer", "[Perimeters][StaggerPerimeters]")
+{
+    DynamicPrintConfig config = base_config("arachne");
+    config.set_deserialize_strict({
+        { "wall_loops",                              4 },
+        { "stagger_perimeters",                      true },
+        { "stagger_perimeters_extrusion_multiplier", 1.05 },
+        { "wall_sequence",                           "inner wall/outer wall" },
+        { "enable_arc_fitting",                      "0" },
+    });
+
+    Print print;
+    Slic3r::Test::init_and_process_print({ make_cube(20., 20., 20.) }, print, config);
+
+    const auto &layers = print.objects().front()->layers();
+    REQUIRE(layers.size() > 10);
+    const coord_t expected_z_shift = scale_(0.1); // half of 0.2mm layer_height
+
+    // First two layers stay flat for bed adhesion.
+    for (size_t i = 0; i < 2; ++i) {
+        const StaggerLayerStats stats = collect_stagger_stats(*layers[i], expected_z_shift);
+        CHECK(stats.external_staggered == 0);
+        CHECK(stats.inner_staggered == 0);
+    }
+
+    // Interior layers stagger odd inner rings (inset 1, 3) while keeping outer wall (0) and even inner ring (2) flat.
+    for (size_t i = 2; i + 1 < layers.size(); ++i) {
+        const StaggerLayerStats stats = collect_stagger_stats(*layers[i], expected_z_shift);
+        CAPTURE(i, stats.first_bad_z, expected_z_shift);
+        CHECK(stats.external_paths > 0);
+        CHECK(stats.external_staggered == 0);
+        CHECK(stats.inner_staggered > 0);
+        CHECK(stats.inner_flat > 0);
+        CHECK(stats.all_shifts_half_h);
+    }
+
+    // Topmost layer has no upper_slices coverage, so inner walls stay flat to cap cleanly.
+    {
+        const StaggerLayerStats top_stats = collect_stagger_stats(*layers.back(), expected_z_shift);
+        CHECK(top_stats.external_staggered == 0);
+        CHECK(top_stats.inner_staggered == 0);
+    }
+
+    // Verify emitted G-code actually moves to nominal_z + 0.1 during Inner wall and returns to nominal_z for Outer wall.
+    const std::string gcode = Slic3r::Test::gcode(print);
+    GCodeReader reader;
+    std::string role;
+    double cur_z = 0.0;
+    bool saw_staggered_inner_z = false;
+    bool saw_flat_outer_z      = false;
+    reader.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+        if (line.raw().rfind(";TYPE:", 0) == 0) {
+            role = line.raw().substr(6);
+            return;
+        }
+        float z_val = 0.f;
+        if (line.cmd_is("G1") && line.has_value('Z', z_val))
+            cur_z = z_val;
+        if (line.cmd_is("G1") && line.extruding(self)) {
+            const double frac = std::fmod(cur_z * 10.0, 2.0); // 0.2mm layers -> 0.0 mod 2; +0.1mm -> 1.0 mod 2
+            if (role == "Inner wall" && cur_z > 0.5 && cur_z < 19.5 && std::abs(frac - 1.0) < 0.05)
+                saw_staggered_inner_z = true;
+            if (role == "Outer wall" && cur_z > 0.5 && cur_z < 19.5) {
+                CHECK(std::abs(frac - 1.0) > 0.1);
+                saw_flat_outer_z = true;
+            }
+        }
+    });
+    CHECK(saw_staggered_inner_z);
+    CHECK(saw_flat_outer_z);
+}
+
+TEST_CASE("stagger_perimeters slope guard keeps uncovered ledge inner walls flat", "[Perimeters][StaggerPerimeters]")
+{
+    DynamicPrintConfig config = base_config("arachne");
+    config.set_deserialize_strict({
+        { "wall_loops",         3 },
+        { "stagger_perimeters", true },
+        { "wall_sequence",      "inner wall/outer wall" },
+    });
+
+    Print print;
+    Slic3r::Test::init_and_process_print({ step_with_ledge() }, print, config);
+
+    const auto &layers = print.objects().front()->layers();
+    const coord_t expected_z_shift = scale_(0.1);
+
+    bool checked_below_ledge = false;
+    bool checked_at_ledge    = false;
+    bool checked_above_ledge = false;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        const Layer *layer = layers[i];
+        if (i == 4) {
+            const StaggerLayerStats stats = collect_stagger_stats(*layer, expected_z_shift);
+            CHECK(stats.inner_staggered > 0);
+            checked_below_ledge = true;
+        } else if (std::abs(layer->print_z - ledge_z) < 1e-4) {
+            // At ledge_z (top of 60x60 base), the outer 3mm ring is not covered by the 54x54 column above.
+            const StaggerLayerStats stats = collect_stagger_stats(*layer, expected_z_shift);
+            CHECK(stats.inner_staggered == 0);
+            checked_at_ledge = true;
+        } else if (layer->print_z > ledge_z + 1.0 && i + 2 < layers.size() && !checked_above_ledge) {
+            const StaggerLayerStats stats = collect_stagger_stats(*layer, expected_z_shift);
+            CHECK(stats.inner_staggered > 0);
+            checked_above_ledge = true;
+        }
+    }
+    CHECK(checked_below_ledge);
+    CHECK(checked_at_ledge);
+    CHECK(checked_above_ledge);
+}
+
+TEST_CASE("stagger_perimeters_extrusion_multiplier scales staggered inner walls without ZAA double-compensation", "[Perimeters][StaggerPerimeters]")
+{
+    auto total_inner_wall_e = [](double mult) {
+        DynamicPrintConfig config = base_config("arachne");
+        config.set_deserialize_strict({
+            { "wall_loops",                              3 },
+            { "stagger_perimeters",                      true },
+            { "stagger_perimeters_extrusion_multiplier", mult },
+            { "wall_sequence",                           "inner wall/outer wall" },
+            { "use_relative_e_distances",                true },
+            { "enable_arc_fitting",                      "0" },
+        });
+        const std::string gcode = Slic3r::Test::slice({ make_cube(20., 20., 20.) }, config);
+        GCodeReader reader;
+        std::string role;
+        double sum_e = 0.0;
+        reader.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+            if (line.raw().rfind(";TYPE:", 0) == 0) {
+                role = line.raw().substr(6);
+                return;
+            }
+            if (role == "Inner wall" && line.cmd_is("G1") && line.extruding(self))
+                sum_e += line.dist_E(self);
+        });
+        return sum_e;
+    };
+
+    const double e_100 = total_inner_wall_e(1.0);
+    const double e_110 = total_inner_wall_e(1.10);
+    REQUIRE(e_100 > 0.0);
+    const double ratio = e_110 / e_100;
+    // With wall_loops=3, 1 of 2 inner walls (inset 1) is staggered on interior layers, so total
+    // inner-wall E increases by ~5% (not ~50% as ZAA's height-ratio formula would cause).
+    CHECK(ratio > 1.03);
+    CHECK(ratio < 1.08);
+}

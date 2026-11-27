@@ -162,6 +162,7 @@ public:
     //BBS
     double      smaller_width_ext_mm3_per_mm()   const { return m_ext_mm3_per_mm_smaller_width; }
     Polygons    lower_slices_polygons() const { return m_lower_slices_polygons; }
+    const Polygons& upper_slices_polygons() const { return m_upper_slices_polygons; }
     // ORCA: the slices less the slivers the wall generator prints nothing for, so they never count as support.
     ExPolygons  printable_slices(const ExPolygons &slices) const;
     // ORCA: whether this layer prints its outer walls first for the brim, see brim_puts_outer_walls_first().
@@ -183,6 +184,9 @@ private:
     //BBS
     double      m_ext_mm3_per_mm_smaller_width;
     Polygons    m_lower_slices_polygons;
+    // Orca: cached upper_slices polygons used by stagger_perimeters to ensure staggered
+    // inner walls stay strictly covered by the next layer above.
+    Polygons    m_upper_slices_polygons;
 };
 
 // ORCA: a brim against the outer walls makes the first layer print them first, whatever the wall sequence, so the

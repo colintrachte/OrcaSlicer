@@ -1812,6 +1812,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "wall_direction"
             || opt_key == "enable_overhang_speed"
             || opt_key == "detect_thin_wall"
+            || opt_key == "stagger_perimeters"
             || opt_key == "precise_outer_wall") {
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posSupportMaterial);
@@ -1882,6 +1883,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "brim_flow_ratio"
             || opt_key == "filament_flow_ratio"
             || opt_key == "scarf_joint_flow_ratio"
+            || opt_key == "stagger_perimeters_extrusion_multiplier"
             || opt_key == "wipe_inward"
             || opt_key == "wipe_inward_distance"
             || opt_key == "retract_after_outer_wall"

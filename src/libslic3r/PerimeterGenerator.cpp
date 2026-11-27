@@ -409,6 +409,44 @@ struct PerimeterGeneratorArachneExtrusion
     bool is_contour = false;
 };
 
+// Orca: stagger_perimeters ("brick layers"). Odd inner-wall rings (inset_idx % 2 == 1) on layers
+// past the first two (bed adhesion) are raised by half a layer height so adjacent wall rings
+// interlock vertically while each individual ring maintains a constant 1.0 * layer_height pitch.
+// The outer wall (inset_idx == 0) and even inner rings are left untouched. Any ring segment not
+// fully covered by upper_slices (top surfaces or inward slopes) is left flat so it caps cleanly.
+static bool perimeter_stagger_path_is_safe(const PerimeterGenerator &perimeter_generator, const ExtrusionPath &path)
+{
+    const Polygons &upper_polygons = perimeter_generator.upper_slices_polygons();
+    if (upper_polygons.empty())
+        return false;
+    Polylines remaining = diff_pl(Polylines{ path.polyline.to_polyline() }, upper_polygons);
+    return remaining.empty();
+}
+
+static void apply_perimeter_stagger(const PerimeterGenerator &perimeter_generator, const Arachne::ExtrusionLine *extrusion, ExtrusionPaths &paths)
+{
+    if (!perimeter_generator.config->stagger_perimeters ||
+        perimeter_generator.config->zaa_enabled ||
+        perimeter_generator.config->wall_sequence == WallSequence::InnerOuterInner ||
+        perimeter_generator.layer_id < 2 ||
+        extrusion->inset_idx % 2 == 0)
+        return;
+
+    const coord_t z_shift = coord_t(std::llround(scale_(perimeter_generator.layer_height / 2.0)));
+    if (z_shift <= 0)
+        return;
+
+    for (ExtrusionPath &path : paths) {
+        if (path.role() == erOverhangPerimeter)
+            continue;
+        if (!perimeter_stagger_path_is_safe(perimeter_generator, path))
+            continue;
+        path.polyline = Polyline3(path.polyline.to_polyline(), z_shift);
+        path.z_contoured = true;
+        path.is_staggered = true;
+    }
+}
+
 static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& perimeter_generator, std::vector<PerimeterGeneratorArachneExtrusion>& pg_extrusions,
     bool &steep_overhang_contour, bool &steep_overhang_hole)
 {
@@ -573,6 +611,8 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
 
             extrusion_paths_append(paths, *extrusion, role, is_external ? perimeter_generator.ext_perimeter_flow : perimeter_generator.perimeter_flow);
         }
+
+        apply_perimeter_stagger(perimeter_generator, extrusion, paths);
 
         // Append paths to collection.
         if (!paths.empty()) {
@@ -2677,6 +2717,12 @@ void PerimeterGenerator::process_arachne()
         // in the current layer
         double nozzle_diameter = this->print_config->nozzle_diameter.get_at(this->config->outer_wall_filament_id - 1);
         m_lower_slices_polygons = offset(*this->lower_slices, float(scale_(+nozzle_diameter / 2)));
+    }
+
+    // Orca: cache upper layer slices so stagger_perimeters keeps staggered inner walls strictly
+    // inside the next layer's footprint (preventing protrusion through top surfaces or slopes).
+    if (this->upper_slices != nullptr && this->config->stagger_perimeters && !m_spiral_vase) {
+        m_upper_slices_polygons = to_polygons(*this->upper_slices);
     }
 
     Surfaces all_surfaces = this->slices->surfaces;

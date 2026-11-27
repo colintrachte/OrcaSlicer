@@ -9336,6 +9336,11 @@ double GCode::extrusion_mm3_per_mm(const ExtrusionPath &path, bool on_first_laye
         _mm3_per_mm *= m_config.scarf_joint_flow_ratio;
     }
 
+    // Orca: compensate flow on inner-wall rings raised by stagger_perimeters.
+    if (path.is_staggered) {
+        _mm3_per_mm *= m_config.stagger_perimeters_extrusion_multiplier;
+    }
+
     if (m_config.set_other_flow_ratios) {
         if (path.role() == erExternalPerimeter) {
             _mm3_per_mm *= m_config.outer_wall_flow_ratio;
@@ -10216,7 +10221,10 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                         coordf_t z_diff = unscale_(line.b.z());
 
                         double extrusion_ratio = 1;
-                        if (path.role() != erIroning) {
+                        // Orca: stagger_perimeters already compensates flow via
+                        // stagger_perimeters_extrusion_multiplier above; skip ZAA's
+                        // height-ratio scaling so it does not double-compensate.
+                        if (path.role() != erIroning && !path.is_staggered) {
                             extrusion_ratio = (path.height + z_diff) / path.height;
                         }
 

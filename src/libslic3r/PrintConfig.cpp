@@ -5516,6 +5516,26 @@ void PrintConfigDef::init_fff_params()
     def->mode     = comExpert;
     def->set_default_value(new ConfigOptionFloat(0.05));
 
+    def = this->add("stagger_perimeters", coBool);
+    def->label    = L("Stagger perimeters");
+    def->category = L("Strength");
+    def->tooltip  = L("Experimental: raise alternating inner-wall rings by half a layer height "
+                      "(like bricks in a wall) so vertical seams between adjacent rings interlock. "
+                      "Requires the Arachne wall generator. The outer wall is left unaffected. "
+                      "Incompatible with Z contouring, spiral vase, and Inner/Outer/Inner wall order.");
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionBool(false));
+
+    def = this->add("stagger_perimeters_extrusion_multiplier", coFloat);
+    def->label    = L("Stagger perimeters extrusion multiplier");
+    def->category = L("Strength");
+    def->tooltip  = L("Extra flow applied to staggered inner-wall segments to compensate for the "
+                      "raised Z-height.");
+    def->min      = 1;
+    def->max      = 2;
+    def->mode     = comAdvanced;
+    def->set_default_value(new ConfigOptionFloat(1.05));
+
     def = this->add("layer_change_gcode", coString);
     def->label = L("Layer change G-code");
     def->tooltip = L("This G-code is inserted at every layer change after the Z lift.");
