@@ -741,25 +741,20 @@ void ConfigManipulation::update_print_fff_config(DynamicPrintConfig* config, con
         is_msg_dlg_already_exist = false;
     }
 
-    // Orca: stagger_perimeters ("brick layers") needs Arachne (to know inset_idx), and its
-    // Z-shift on alternating inner walls conflicts with Z contouring (ZAA) and InnerOuterInner.
-    if (config->opt_bool("stagger_perimeters") &&
-        (!have_arachne || config->opt_bool("zaa_enabled") ||
-         config->opt_enum<WallSequence>("wall_sequence") == WallSequence::InnerOuterInner))
+    // Orca: brick layers works on either generator's output. Its wall-height profile
+    // cannot be combined with Z contouring's independent Z modifications.
+    if (config->opt_bool("stagger_perimeters") && config->opt_bool("zaa_enabled"))
     {
-        wxString msg_text = _(L("Stagger perimeters requires the Arachne Wall Generator, and is incompatible "
-                                 "with Z contouring and the Inner/Outer/Inner wall printing order."));
-        msg_text += "\n\n" + _(L("Change these settings automatically?\n"
-                                    "Yes - Enable Arachne Wall Generator, disable Z contouring, and set the wall printing order to Inner/Outer\n"
-                                    "No  - Disable Stagger perimeters"));
+        wxString msg_text = _L("Brick layers is incompatible with Z contouring.\n\n"
+                               "Disable Z contouring automatically?\n"
+                               "Yes - Disable Z contouring\n"
+                               "No - Disable Brick layers");
         MessageDialog dialog(m_msg_dlg_parent, msg_text, "", wxICON_WARNING | wxYES | wxNO);
         DynamicPrintConfig new_conf = *config;
         is_msg_dlg_already_exist = true;
         auto answer = dialog.ShowModal();
         if (answer == wxID_YES) {
-            new_conf.set_key_value("wall_generator", new ConfigOptionEnum<PerimeterGeneratorType>(PerimeterGeneratorType::Arachne));
             new_conf.set_key_value("zaa_enabled", new ConfigOptionBool(false));
-            new_conf.set_key_value("wall_sequence", new ConfigOptionEnum<WallSequence>(WallSequence::InnerOuter));
         } else {
             new_conf.set_key_value("stagger_perimeters", new ConfigOptionBool(false));
         }
@@ -840,8 +835,10 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     bool have_perimeters = config->opt_int("wall_loops") > 0;
     const wxString wall_loops_reason = _L("Set wall loops above zero to use this setting.");
     for (auto el : { "extra_perimeters_on_overhangs", "ensure_vertical_shell_thickness", "detect_thin_wall", "detect_overhang_wall",
-        "seam_position", "staggered_inner_seams", "wall_sequence", "outer_wall_line_width", "stagger_perimeters" })
+        "seam_position", "staggered_inner_seams", "wall_sequence", "outer_wall_line_width" })
         toggle_field(el, have_perimeters, -1, wall_loops_reason);
+    toggle_field("stagger_perimeters", config->opt_int("wall_loops") >= 2, -1,
+                 _L("Set at least two wall loops to use Brick layers."));
     for (auto el : { "inner_wall_speed", "outer_wall_speed", "small_perimeter_speed", "small_perimeter_threshold",
                      "inner_wall_volumetric_flow", "outer_wall_volumetric_flow" })
         toggle_field(el, have_perimeters, variant_index, wall_loops_reason);
@@ -1201,7 +1198,8 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
     for (auto el : {"zaa_minimize_perimeter_height", "zaa_min_z", "zaa_dont_alternate_fill_direction", "ironing_expansion"})
         toggle_line(el, has_zaa, -1, _L("Enable Z contouring to use this setting."));
 
-    toggle_line("stagger_perimeters_extrusion_multiplier", config->opt_bool("stagger_perimeters"), -1, _L("Enable stagger perimeters to use this setting."));
+    toggle_line("stagger_perimeters_amount", config->opt_bool("stagger_perimeters") && config->opt_int("wall_loops") >= 2, -1, _L("Enable stagger perimeters and set at least two wall loops to use this setting."));
+    toggle_line("stagger_perimeters_extrusion_multiplier", config->opt_bool("stagger_perimeters") && config->opt_int("wall_loops") >= 2, -1, _L("Enable stagger perimeters and set at least two wall loops to use this setting."));
 
     bool have_sequential_printing = (config->opt_enum<PrintSequence>("print_sequence") == PrintSequence::ByObject);
     // for (auto el : { "extruder_clearance_radius", "extruder_clearance_height_to_rod", "extruder_clearance_height_to_lid" })
@@ -1311,7 +1309,7 @@ void ConfigManipulation::toggle_print_fff_options(DynamicPrintConfig *config, in
 
     bool have_arachne = config->opt_enum<PerimeterGeneratorType>("wall_generator") == PerimeterGeneratorType::Arachne;
     for (auto el : {"wall_transition_length", "wall_transition_filter_deviation", "wall_transition_angle", "min_feature_size", "min_length_factor",
-        "min_bead_width", "wall_distribution_count", "initial_layer_min_bead_width", "wall_maximum_resolution", "wall_maximum_deviation", "stagger_perimeters"})
+        "min_bead_width", "wall_distribution_count", "initial_layer_min_bead_width", "wall_maximum_resolution", "wall_maximum_deviation"})
         toggle_line(el, have_arachne, -1, _L("Select the Arachne wall generator to use this setting."));
     toggle_field("detect_thin_wall", !have_arachne, -1, _L("Thin wall detection is unavailable with the Arachne wall generator."));
 

@@ -636,6 +636,8 @@ void PrintObject::make_perimeters()
     m_print->throw_if_canceled();
     BOOST_LOG_TRIVIAL(debug) << "Generating perimeters in parallel - end";
 
+    resolve_perimeter_stagger(m_layers, [this]() { m_print->throw_if_canceled(); });
+
     this->set_done(posPerimeters);
 }
 
@@ -1813,6 +1815,7 @@ bool PrintObject::invalidate_state_by_config_options(
             || opt_key == "enable_overhang_speed"
             || opt_key == "detect_thin_wall"
             || opt_key == "stagger_perimeters"
+            || opt_key == "stagger_perimeters_amount"
             || opt_key == "precise_outer_wall") {
             steps.emplace_back(posPerimeters);
             steps.emplace_back(posSupportMaterial);

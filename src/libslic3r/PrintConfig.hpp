@@ -1695,6 +1695,7 @@ PRINT_CONFIG_CLASS_DEFINE(
 
     // Orca: stagger_perimeters ("brick layers" / staggered inner perimeters)
     ((ConfigOptionBool,                 stagger_perimeters))
+    ((ConfigOptionPercent,              stagger_perimeters_amount))
     ((ConfigOptionFloat,                stagger_perimeters_extrusion_multiplier))
     )
 

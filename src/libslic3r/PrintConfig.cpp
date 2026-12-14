@@ -5517,23 +5517,40 @@ void PrintConfigDef::init_fff_params()
     def->set_default_value(new ConfigOptionFloat(0.05));
 
     def = this->add("stagger_perimeters", coBool);
-    def->label    = L("Stagger perimeters");
+    def->label    = L("Brick layers (staggered perimeters)");
     def->category = L("Strength");
-    def->tooltip  = L("Experimental: raise alternating inner-wall rings by half a layer height "
-                      "(like bricks in a wall) so vertical seams between adjacent rings interlock. "
-                      "Requires the Arachne wall generator. The outer wall is left unaffected. "
-                      "Incompatible with Z contouring, spiral vase, and Inner/Outer/Inner wall order.");
-    def->mode     = comAdvanced;
+    def->tooltip  = L("Experimental: raise alternating inner-wall rings by the selected fraction of a layer height (50% by default), "
+                      "starting after the first two layers. The same rings stay raised on successive layers, "
+                      "interlocking with their neighbours. Works with both Classic and Arachne wall generators. "
+                      "Outer walls stay at their normal height. Whole connected walls move together where "
+                      "the walls above and below overlap and the next layer covers the full bead. "
+                      "The offset is reduced before shorter layers, and flow is adjusted to the deposited height. "
+                      "Scarf seams are skipped on raised walls and their caps. "
+                      "Incompatible with Z contouring, spiral vase, and belt printers.");
+    def->mode     = comSimple;
     def->set_default_value(new ConfigOptionBool(false));
 
-    def = this->add("stagger_perimeters_extrusion_multiplier", coFloat);
-    def->label    = L("Stagger perimeters extrusion multiplier");
+    def = this->add("stagger_perimeters_amount", coPercent);
+    def->label    = L("Brick layers stagger amount");
     def->category = L("Strength");
-    def->tooltip  = L("Extra flow applied to staggered inner-wall segments to compensate for the "
-                      "raised Z-height.");
+    def->tooltip  = L("Vertical offset of alternating inner-wall rings as a percentage of layer height. "
+                      "50% gives a half-layer stagger; 0% leaves all walls flat. "
+                      "The offset uses the smaller of the current and next layer heights. "
+                      "The 90% limit leaves a positive-height cap. Walls without sufficient overlap or bead width stay flat. "
+                      "Outer walls remain unchanged, so use a section view to inspect the internal stagger.");
+    def->sidetext = "%";
+    def->min      = 0;
+    def->max      = 90;
+    def->mode     = comSimple;
+    def->set_default_value(new ConfigOptionPercent(50));
+
+    def = this->add("stagger_perimeters_extrusion_multiplier", coFloat);
+    def->label    = L("Brick layers extrusion multiplier");
+    def->category = L("Strength");
+    def->tooltip  = L("Flow tuning multiplier for raised inner walls, applied after automatic entry and cap height compensation.");
     def->min      = 1;
     def->max      = 2;
-    def->mode     = comAdvanced;
+    def->mode     = comSimple;
     def->set_default_value(new ConfigOptionFloat(1.05));
 
     def = this->add("layer_change_gcode", coString);

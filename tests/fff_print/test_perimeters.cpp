@@ -9,6 +9,7 @@
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Layer.hpp"
 #include "libslic3r/Print.hpp"
+#include "libslic3r/Flow.hpp"
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Model.hpp"
 #include "libslic3r/TriangleMesh.hpp"
@@ -25,6 +26,7 @@
 #include "libslic3r/Polygon.hpp"
 #include "libslic3r/Polyline.hpp"
 #include <limits>
+#include <map>
 #include <string>
 #include <utility>
 #include <vector>
@@ -1782,14 +1784,19 @@ StaggerLayerStats collect_stagger_stats(const Layer &layer, coord_t expected_z_s
 
 } // namespace
 
-TEST_CASE("stagger_perimeters raises alternating inner walls and preserves outer walls and top layer", "[Perimeters][StaggerPerimeters]")
+TEST_CASE("Brick layers interleaves neighbouring wall rings with either wall generator", "[Perimeters][StaggerPerimeters]")
 {
-    DynamicPrintConfig config = base_config("arachne");
+    const char *generator = GENERATE("classic", "arachne");
+    const char *order = GENERATE("inner wall/outer wall", "outer wall/inner wall", "inner-outer-inner wall");
+    const double amount = GENERATE(25., 50., 90.);
+    CAPTURE(generator, order, amount);
+    DynamicPrintConfig config = base_config(generator);
     config.set_deserialize_strict({
         { "wall_loops",                              4 },
         { "stagger_perimeters",                      true },
+        { "stagger_perimeters_amount",               amount },
         { "stagger_perimeters_extrusion_multiplier", 1.05 },
-        { "wall_sequence",                           "inner wall/outer wall" },
+        { "wall_sequence",                           order },
         { "enable_arc_fitting",                      "0" },
     });
 
@@ -1798,7 +1805,8 @@ TEST_CASE("stagger_perimeters raises alternating inner walls and preserves outer
 
     const auto &layers = print.objects().front()->layers();
     REQUIRE(layers.size() > 10);
-    const coord_t expected_z_shift = scale_(0.1); // half of 0.2mm layer_height
+    const double expected_shift_mm = 0.2 * amount * 0.01;
+    const coord_t expected_z_shift = scale_(expected_shift_mm);
 
     // First two layers stay flat for bed adhesion.
     for (size_t i = 0; i < 2; ++i) {
@@ -1807,7 +1815,9 @@ TEST_CASE("stagger_perimeters raises alternating inner walls and preserves outer
         CHECK(stats.inner_staggered == 0);
     }
 
-    // Interior layers stagger odd inner rings (inset 1, 3) while keeping outer wall (0) and even inner ring (2) flat.
+    // The reference offsets alternate wall loops, not alternate layers. Check each
+    // ring's phase and pitch, rather than accepting any positive Z movement as success.
+    std::map<int, double> previous_z;
     for (size_t i = 2; i + 1 < layers.size(); ++i) {
         const StaggerLayerStats stats = collect_stagger_stats(*layers[i], expected_z_shift);
         CAPTURE(i, stats.first_bad_z, expected_z_shift);
@@ -1816,6 +1826,25 @@ TEST_CASE("stagger_perimeters raises alternating inner walls and preserves outer
         CHECK(stats.inner_staggered > 0);
         CHECK(stats.inner_flat > 0);
         CHECK(stats.all_shifts_half_h);
+        for (const LayerRegion *region : layers[i]->regions())
+            for (const ExtrusionEntity *entity : region->perimeters.flatten().entities) {
+                const auto *loop = dynamic_cast<const ExtrusionLoop *>(entity);
+                if (!loop)
+                    continue;
+                const int depth = loop->inset_idx;
+                REQUIRE(depth >= 0);
+                const bool raised = depth % 2 == 1;
+                CAPTURE(depth);
+                for (const ExtrusionPath &path : loop->paths) {
+                    CHECK(path.is_staggered == raised);
+                    for (const Point3 &point : path.polyline.points)
+                        CHECK(point.z() == (raised ? expected_z_shift : 0));
+                }
+                const double actual_z = layers[i]->print_z + unscale_(loop->paths.front().polyline.first_point().z());
+                if (previous_z.count(depth))
+                    CHECK_THAT(actual_z - previous_z[depth], Catch::Matchers::WithinAbs(0.2, 1e-6));
+                previous_z[depth] = actual_z;
+            }
     }
 
     // Topmost layer has no upper_slices coverage, so inner walls stay flat to cap cleanly.
@@ -1825,9 +1854,11 @@ TEST_CASE("stagger_perimeters raises alternating inner walls and preserves outer
         CHECK(top_stats.inner_staggered == 0);
     }
 
-    // Verify emitted G-code actually moves to nominal_z + 0.1 during Inner wall and returns to nominal_z for Outer wall.
+    // Verify emitted G-code actually moves to nominal_z + the requested offset
+    // during Inner wall and returns to nominal_z for Outer wall.
     const std::string gcode = Slic3r::Test::gcode(print);
     GCodeReader reader;
+    reader.apply_config(config);
     std::string role;
     double cur_z = 0.0;
     bool saw_staggered_inner_z = false;
@@ -1840,12 +1871,13 @@ TEST_CASE("stagger_perimeters raises alternating inner walls and preserves outer
         float z_val = 0.f;
         if (line.cmd_is("G1") && line.has_value('Z', z_val))
             cur_z = z_val;
-        if (line.cmd_is("G1") && line.extruding(self)) {
-            const double frac = std::fmod(cur_z * 10.0, 2.0); // 0.2mm layers -> 0.0 mod 2; +0.1mm -> 1.0 mod 2
-            if (role == "Inner wall" && cur_z > 0.5 && cur_z < 19.5 && std::abs(frac - 1.0) < 0.05)
+        if (line.cmd_is("G1") && line.extruding(self) && line.dist_XY(self) > EPSILON) {
+            const double phase = cur_z - 0.2 * std::round(cur_z / 0.2);
+            const double expected_phase = expected_shift_mm - 0.2 * std::round(expected_shift_mm / 0.2);
+            if (role == "Inner wall" && cur_z > 0.5 && cur_z < 19.5 && std::abs(phase - expected_phase) < 1e-5)
                 saw_staggered_inner_z = true;
             if (role == "Outer wall" && cur_z > 0.5 && cur_z < 19.5) {
-                CHECK(std::abs(frac - 1.0) > 0.1);
+                CHECK_THAT(phase, Catch::Matchers::WithinAbs(0., 1e-5));
                 saw_flat_outer_z = true;
             }
         }
@@ -1883,7 +1915,7 @@ TEST_CASE("stagger_perimeters slope guard keeps uncovered ledge inner walls flat
             const StaggerLayerStats stats = collect_stagger_stats(*layer, expected_z_shift);
             CHECK(stats.inner_staggered == 0);
             checked_at_ledge = true;
-        } else if (layer->print_z > ledge_z + 1.0 && i + 2 < layers.size() && !checked_above_ledge) {
+        } else if (i % 2 == 0 && layer->print_z > ledge_z + 1.0 && i + 2 < layers.size() && !checked_above_ledge) {
             const StaggerLayerStats stats = collect_stagger_stats(*layer, expected_z_shift);
             CHECK(stats.inner_staggered > 0);
             checked_above_ledge = true;
@@ -1925,8 +1957,300 @@ TEST_CASE("stagger_perimeters_extrusion_multiplier scales staggered inner walls 
     const double e_110 = total_inner_wall_e(1.10);
     REQUIRE(e_100 > 0.0);
     const double ratio = e_110 / e_100;
-    // With wall_loops=3, 1 of 2 inner walls (inset 1) is staggered on interior layers, so total
-    // inner-wall E increases by ~5% (not ~50% as ZAA's height-ratio formula would cause).
+    // With three walls, one of the two inner rings stays raised on interior layers.
     CHECK(ratio > 1.03);
-    CHECK(ratio < 1.08);
+    CHECK(ratio < 1.09);
+}
+
+TEST_CASE("Raised wall entry and final caps use the deposited height", "[Perimeters][StaggerPerimeters]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    const char *order = GENERATE("inner wall/outer wall", "outer wall/inner wall");
+    DynamicPrintConfig config = base_config(generator);
+    config.set_deserialize_strict({
+        { "wall_loops", 4 },
+        { "stagger_perimeters", true },
+        { "stagger_perimeters_extrusion_multiplier", 1.0 },
+        { "wall_sequence", order },
+        { "enable_overhang_speed", false },
+    });
+    Print print;
+    init_and_process_print({ make_cube(20., 20., 4.) }, print, config);
+    const auto &layers = print.objects().front()->layers();
+    REQUIRE(layers.size() == 20);
+    size_t entries = 0, caps = 0, steady = 0;
+    for (size_t i = 0; i < layers.size(); ++i) {
+        for (const LayerRegion *region : layers[i]->regions()) {
+            for_each_extrusion_path(region->perimeters, [&](const ExtrusionPath &path) {
+                if (path.role() != erPerimeter)
+                    return;
+                const double expected_height = path.is_staggered && i == 2 ? 0.3 :
+                                               !path.is_staggered && path.height < 0.15 ? 0.1 : 0.2;
+                CAPTURE(i, path.width, path.height);
+                CHECK_THAT(path.height, Catch::Matchers::WithinAbs(expected_height, 1e-6));
+                const Flow expected(path.width, float(expected_height), region->flow(frPerimeter).nozzle_diameter());
+                CHECK_THAT(path.mm3_per_mm, Catch::Matchers::WithinAbs(expected.mm3_per_mm(), 1e-6));
+                entries += path.is_staggered && i == 2;
+                caps += i + 1 == layers.size() && path.height < 0.15;
+                steady += path.is_staggered && i > 2;
+            });
+            for (const ExtrusionEntity *entity : region->perimeters.flatten().entities) {
+                if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(entity)) {
+                    REQUIRE_FALSE(loop->paths.empty());
+                    for (size_t j = 0; j < loop->paths.size(); ++j)
+                        CHECK(loop->paths[j].polyline.last_point() ==
+                              loop->paths[(j + 1) % loop->paths.size()].polyline.first_point());
+                }
+            }
+        }
+    }
+    CHECK(entries > 0);
+    CHECK(caps > 0);
+    CHECK(steady > 0);
+}
+
+TEST_CASE("Changing wall sections keep connected extrusions continuous", "[Perimeters][StaggerPerimeters]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    const TestMesh shape = GENERATE(TestMesh::slopy_cube, TestMesh::overhang);
+    DynamicPrintConfig config = base_config(generator);
+    config.set_deserialize_strict({ { "stagger_perimeters", true }, { "wall_loops", 4 } });
+    Print print;
+    init_and_process_print({ mesh(shape) }, print, config);
+    size_t checked_loops = 0;
+    for (const Layer *layer : print.objects().front()->layers())
+        for (const LayerRegion *region : layer->regions())
+            for (const ExtrusionEntity *entity : region->perimeters.flatten().entities)
+                if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(entity)) {
+                    REQUIRE_FALSE(loop->paths.empty());
+                    for (size_t i = 0; i < loop->paths.size(); ++i) {
+                        CHECK(loop->paths[i].polyline.last_point() ==
+                              loop->paths[(i + 1) % loop->paths.size()].polyline.first_point());
+                        CHECK(loop->paths[i].is_staggered == loop->paths.front().is_staggered);
+                    }
+                    ++checked_loops;
+                }
+    CHECK(checked_loops > 0);
+}
+
+TEST_CASE("Variable layer heights preserve brick layers and positive cap heights", "[Perimeters][StaggerPerimeters]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    DynamicPrintConfig config = base_config(generator);
+    config.set_deserialize_strict({ { "stagger_perimeters", true } });
+    Print print;
+    Model model;
+    init_print({ make_cube(20., 20., 4.) }, print, model, config, nullptr, false);
+    DynamicPrintConfig range;
+    range.set_key_value("layer_height", new ConfigOptionFloat(0.1));
+    model.objects.front()->layer_config_ranges[{2., 4.}].assign_config(std::move(range));
+    print.apply(model, config);
+    print.process();
+    bool saw_short_layer = false;
+    size_t raised_paths = 0;
+    for (const Layer *layer : print.objects().front()->layers()) {
+        saw_short_layer |= layer->height < 0.15;
+        for (const LayerRegion *region : layer->regions())
+            for_each_extrusion_path(region->perimeters, [&](const ExtrusionPath &path) {
+                CHECK(path.height > 0.);
+                raised_paths += path.is_staggered;
+            });
+    }
+    CHECK(saw_short_layer);
+    CHECK(raised_paths > 0);
+}
+
+TEST_CASE("A precise final layer does not disable brick layers throughout the object", "[Perimeters][StaggerPerimeters]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    const double height = GENERATE(5.0, 5.1);
+    DynamicPrintConfig config = base_config(generator);
+    config.set_deserialize_strict({
+        { "stagger_perimeters", true }, { "wall_loops", 4 },
+        { "initial_layer_print_height", 0.22 }, { "precise_z_height", true },
+    });
+    Print print;
+    init_and_process_print({ make_cube(20., 20., height) }, print, config);
+    const auto &layers = print.objects().front()->layers();
+    REQUIRE(layers.size() > 4);
+    CHECK_THAT(layers.back()->print_z, Catch::Matchers::WithinAbs(height, 1e-5));
+    CHECK(std::abs(layers.back()->height - 0.2) > 1e-4);
+    size_t raised_paths = 0;
+    for (const Layer *layer : layers)
+        for (const LayerRegion *region : layer->regions())
+            for_each_extrusion_path(region->perimeters, [&](const ExtrusionPath &path) {
+                CHECK(path.height > 0.);
+                raised_paths += path.is_staggered;
+            });
+    CHECK(raised_paths > 0);
+    CHECK(collect_stagger_stats(*layers.back(), 0).inner_staggered == 0);
+}
+
+TEST_CASE("Overlapping tapered walls keep brick layers without identical polygons", "[Perimeters][StaggerPerimeters]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    CAPTURE(generator);
+    DynamicPrintConfig config = base_config(generator);
+    config.set_deserialize_strict({ { "stagger_perimeters", true }, { "wall_loops", 3 } });
+    Print print;
+    init_and_process_print({ make_cone(8., 12., 2. * PI / 48.) }, print, config);
+    size_t raised_paths = 0;
+    for (const Layer *layer : print.objects().front()->layers())
+        for (const LayerRegion *region : layer->regions())
+            for_each_extrusion_path(region->perimeters, [&](const ExtrusionPath &path) {
+                raised_paths += path.is_staggered;
+                if (path.is_staggered)
+                    CHECK(path.role() == erPerimeter);
+            });
+    CHECK(raised_paths > 0);
+}
+
+TEST_CASE("Inner scarf settings preserve staggered wall Z and flow", "[Perimeters][StaggerPerimeters]")
+{
+    auto raised_wall_e = [](bool scarf) {
+        DynamicPrintConfig config = base_config("arachne");
+        config.set_deserialize_strict({
+            { "stagger_perimeters", true }, { "wall_loops", 3 },
+            { "use_relative_e_distances", true }, { "enable_arc_fitting", "0" },
+            { "seam_slope_type", scarf ? "all" : "none" },
+            { "seam_slope_inner_walls", scarf }, { "seam_slope_conditional", false },
+        });
+        // All inner walls participate, so flat-wall scarf ramps from another nominal
+        // layer cannot cross the raised Z band being measured.
+        config.set_deserialize_strict({ { "wall_loops", 2 } });
+        const auto gcode = slice({ make_cube(20., 20., 4.) }, config);
+        GCodeReader reader;
+        reader.apply_config(config);
+        std::string role;
+        double e = 0.;
+        reader.parse_buffer(gcode, [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+            if (line.raw().rfind(";TYPE:", 0) == 0)
+                role = line.raw().substr(6);
+            if (role == "Inner wall" && line.extruding(self) && line.dist_XY(self) > 0. &&
+                line.new_Z(self) > 0.65 && line.new_Z(self) < 0.75)
+                e += line.dist_E(self);
+        });
+        return e;
+    };
+    const double ordinary = raised_wall_e(false);
+    REQUIRE(ordinary > 0.);
+    CHECK_THAT(raised_wall_e(true), Catch::Matchers::WithinRel(ordinary, 1e-4));
+}
+
+TEST_CASE("Staggered wall flow is unchanged by speed segmentation", "[Perimeters][StaggerPerimeters]")
+{
+    auto emitted = [](bool partial_support) {
+        DynamicPrintConfig config = base_config("arachne");
+        config.set_deserialize_strict({
+            { "stagger_perimeters", true }, { "wall_loops", 3 },
+            { "use_relative_e_distances", true }, { "enable_arc_fitting", "0" },
+            { "enable_overhang_speed", true }, { "enable_overhang_bridge_fan", false },
+            { "inner_wall_speed", 60. }, { "overhang_1_4_speed", 5. },
+            { "overhang_2_4_speed", 5. }, { "overhang_3_4_speed", 5. }, { "overhang_4_4_speed", 5. },
+            { "slow_down_for_layer_cooling", false },
+        });
+        Print print;
+        init_and_process_print({ make_cube(20., 20., 4.) }, print, config);
+        if (partial_support) {
+            // Exercise the emitter independently of candidate selection: keep the planned
+            // raised wall, but make its quality estimator see half-supported geometry below.
+            Layer *lower = print.get_object(0)->get_layer(3);
+            const Polygons half{ Polygon{ Points{ Point::new_scale(-1., -1.), Point::new_scale(10., -1.),
+                                                  Point::new_scale(10., 21.), Point::new_scale(-1., 21.) } } };
+            lower->lslices = intersection_ex(lower->lslices, half);
+        }
+        GCodeReader reader;
+        reader.apply_config(config);
+        std::string role;
+        double e = 0.;
+        bool slow = false;
+        reader.parse_buffer(gcode(print), [&](GCodeReader &self, const GCodeReader::GCodeLine &line) {
+            if (line.raw().rfind(";TYPE:", 0) == 0)
+                role = line.raw().substr(6);
+            if (role == "Inner wall" && line.extruding(self) && line.dist_XY(self) > 0. &&
+                line.new_Z(self) > 1.05 && line.new_Z(self) < 1.15) {
+                e += line.dist_E(self);
+                slow |= line.new_F(self) < 1200.;
+            }
+        });
+        return std::make_pair(e, slow);
+    };
+    const auto flat_support = emitted(false);
+    const auto partial_support = emitted(true);
+    REQUIRE(flat_support.first > 0.);
+    REQUIRE(partial_support.second);
+    CHECK_THAT(partial_support.first, Catch::Matchers::WithinRel(flat_support.first, 1e-3));
+}
+
+TEST_CASE("Stagger settings keep distinct perimeter regions separate", "[Perimeters][StaggerPerimeters]")
+{
+    Print print;
+    PrintRegionConfig a, b;
+    REQUIRE(Layer::is_perimeter_compatible(print, PrintRegion(a), PrintRegion(b)));
+    b.stagger_perimeters_extrusion_multiplier.value = 1.1;
+    b.stagger_perimeters_amount.value = 25.;
+    CHECK(Layer::is_perimeter_compatible(print, PrintRegion(a), PrintRegion(b)));
+    b.stagger_perimeters.value = true;
+    CHECK_FALSE(Layer::is_perimeter_compatible(print, PrintRegion(a), PrintRegion(b)));
+    a.stagger_perimeters.value = true;
+    CHECK_FALSE(Layer::is_perimeter_compatible(print, PrintRegion(a), PrintRegion(b)));
+    a.stagger_perimeters_extrusion_multiplier = b.stagger_perimeters_extrusion_multiplier;
+    CHECK_FALSE(Layer::is_perimeter_compatible(print, PrintRegion(a), PrintRegion(b)));
+    a.stagger_perimeters_amount = b.stagger_perimeters_amount;
+    CHECK(Layer::is_perimeter_compatible(print, PrintRegion(a), PrintRegion(b)));
+}
+
+TEST_CASE("Changing the stagger amount recalculates wall heights", "[Perimeters][StaggerPerimeters]")
+{
+    const char *generator = GENERATE("classic", "arachne");
+    DynamicPrintConfig config = base_config(generator);
+    config.set_deserialize_strict({ { "stagger_perimeters", true }, { "wall_loops", 4 } });
+    Print print;
+    Model model;
+    init_print({ make_cube(20., 20., 4.) }, print, model, config, nullptr, false);
+    print.process();
+    for (const double amount : { 25., 75., 0., 50. }) {
+        CAPTURE(generator, amount);
+        config.set_deserialize_strict({ { "stagger_perimeters_amount", amount } });
+        print.apply(model, config);
+        print.process();
+        const StaggerLayerStats stats = collect_stagger_stats(*print.objects().front()->layers()[2], scale_(0.2 * amount * 0.01));
+        CHECK(stats.all_shifts_half_h);
+        if (amount == 0.)
+            CHECK(stats.inner_staggered == 0);
+        else
+            CHECK(stats.inner_staggered > 0);
+    }
+}
+
+TEST_CASE("Disabling staggered walls restores a fresh flat slice", "[Perimeters][StaggerPerimeters]")
+{
+    DynamicPrintConfig config = base_config("arachne");
+    config.set_deserialize_strict({ { "stagger_perimeters", true }, { "wall_loops", 3 } });
+    Print incremental;
+    Model model;
+    init_print({ make_cube(20., 20., 4.) }, incremental, model, config, nullptr, false);
+    incremental.process();
+    REQUIRE(collect_stagger_stats(*incremental.objects().front()->layers()[2], scale_(0.1)).inner_staggered > 0);
+    config.set_deserialize_strict({ { "stagger_perimeters", false }, { "stagger_perimeters_extrusion_multiplier", 1.1 } });
+    incremental.apply(model, config);
+    incremental.process();
+    Print fresh;
+    init_and_process_print({ make_cube(20., 20., 4.) }, fresh, config);
+    auto paths = [](const Print &print) {
+        ExtrusionPaths result;
+        for (const Layer *layer : print.objects().front()->layers())
+            for (const LayerRegion *region : layer->regions())
+                for_each_extrusion_path(region->perimeters, [&](const ExtrusionPath &path) { result.push_back(path); });
+        return result;
+    };
+    const auto actual = paths(incremental);
+    const auto expected = paths(fresh);
+    REQUIRE(actual.size() == expected.size());
+    for (size_t i = 0; i < actual.size(); ++i) {
+        CHECK(actual[i].polyline.points == expected[i].polyline.points);
+        CHECK_FALSE(actual[i].is_staggered);
+        CHECK_THAT(actual[i].height, Catch::Matchers::WithinAbs(expected[i].height, 1e-6));
+        CHECK_THAT(actual[i].mm3_per_mm, Catch::Matchers::WithinAbs(expected[i].mm3_per_mm, 1e-6));
+    }
 }

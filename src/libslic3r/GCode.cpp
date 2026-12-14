@@ -8614,7 +8614,12 @@ std::string GCode::extrude_loop(const ExtrusionLoop&                       loop_
     bool enable_seam_slope = ((seam_scarf_type == SeamScarfType::External && !is_hole) || seam_scarf_type == SeamScarfType::All) &&
         !m_config.spiral_mode && !m_config.belt_printer.value &&
         (loop.role() == erExternalPerimeter || (loop.role() == erPerimeter && m_config.seam_slope_inner_walls)) &&
-        layer_id() > 0;
+        layer_id() > 0 &&
+        // Staggered walls and their reduced-height caps already have a vertical profile.
+        // Scarf emission cannot compose that profile with its own slope yet.
+        (!m_config.stagger_perimeters || std::none_of(loop.paths.begin(), loop.paths.end(), [this](const ExtrusionPath &path) {
+            return path.is_staggered || std::abs(path.height - m_layer->height) > EPSILON;
+        }));
     const auto nozzle_diameter = EXTRUDER_CONFIG(nozzle_diameter);
     if (enable_seam_slope && m_config.seam_slope_conditional.value) {
         enable_seam_slope = loop.is_smooth(m_config.scarf_angle_threshold.value * M_PI / 180., nozzle_diameter);
@@ -10432,7 +10437,7 @@ std::string GCode::_extrude_piece(const ExtrusionPath &path, const std::string &
                 coordf_t z_diff = unscale_(processed_point.p.z());
 
                 double extrusion_ratio = 1;
-                if (path.role() != erIroning) {
+                if (path.role() != erIroning && !path.is_staggered) {
                     extrusion_ratio = (path.height + z_diff) / path.height;
                 }
 

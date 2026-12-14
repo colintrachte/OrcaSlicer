@@ -1536,6 +1536,7 @@ static std::vector<std::string> s_Preset_print_options{
     "zaa_min_z",
     "ironing_expansion",
     "stagger_perimeters",
+    "stagger_perimeters_amount",
     "stagger_perimeters_extrusion_multiplier",
 };
 

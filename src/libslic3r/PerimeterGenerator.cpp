@@ -13,6 +13,7 @@
 #include "Point.hpp"
 #include "Flow.hpp"
 #include "PrintConfig.hpp"
+#include "Print.hpp"
 #include "ShortestPath.hpp"
 #include "Surface.hpp"
 #include "VariableWidth.hpp"
@@ -409,41 +410,148 @@ struct PerimeterGeneratorArachneExtrusion
     bool is_contour = false;
 };
 
-// Orca: stagger_perimeters ("brick layers"). Odd inner-wall rings (inset_idx % 2 == 1) on layers
-// past the first two (bed adhesion) are raised by half a layer height so adjacent wall rings
-// interlock vertically while each individual ring maintains a constant 1.0 * layer_height pitch.
-// The outer wall (inset_idx == 0) and even inner rings are left untouched. Any ring segment not
-// fully covered by upper_slices (top surfaces or inward slopes) is left flat so it caps cleanly.
-static bool perimeter_stagger_path_is_safe(const PerimeterGenerator &perimeter_generator, const ExtrusionPath &path)
+// Orca: brick layers offsets alternate inner-wall rings, maintaining that phase on
+// successive layers so neighbouring rings interlock and each ring keeps its normal pitch.
+// Both Classic (loop.depth) and Arachne supply inset_idx. First layers and outer walls
+// stay flat. Whole connected extrusions move together, keeping their 3D endpoints joined.
+void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void()> &throw_if_canceled)
 {
-    const Polygons &upper_polygons = perimeter_generator.upper_slices_polygons();
-    if (upper_polygons.empty())
-        return false;
-    Polylines remaining = diff_pl(Polylines{ path.polyline.to_polyline() }, upper_polygons);
-    return remaining.empty();
-}
-
-static void apply_perimeter_stagger(const PerimeterGenerator &perimeter_generator, const Arachne::ExtrusionLine *extrusion, ExtrusionPaths &paths)
-{
-    if (!perimeter_generator.config->stagger_perimeters ||
-        perimeter_generator.config->zaa_enabled ||
-        perimeter_generator.config->wall_sequence == WallSequence::InnerOuterInner ||
-        perimeter_generator.layer_id < 2 ||
-        extrusion->inset_idx % 2 == 0)
+    if (layers.size() < 4 || std::none_of(layers.begin(), layers.end(), [](const Layer *layer) {
+            return std::any_of(layer->regions().begin(), layer->regions().end(),
+                [](const LayerRegion *region) { return region->region().config().stagger_perimeters.value; });
+        }))
+        return;
+    const PrintConfig &print_config = layers.front()->object()->print()->config();
+    if (print_config.belt_printer || print_config.spiral_mode)
         return;
 
-    const coord_t z_shift = coord_t(std::llround(scale_(perimeter_generator.layer_height / 2.0)));
-    if (z_shift <= 0)
-        return;
+    struct Wall {
+        std::vector<ExtrusionPath *> paths;
+        const LayerRegion *region;
+        Polylines centerlines;
+        Polygons footprint;
+        BoundingBox bounds;
+        BoundingBox footprint_bounds;
+        int inset_idx = -1;
+        Wall *lower = nullptr;
+        Wall *upper = nullptr;
+        double shift = 0.;
+    };
+    // Region identity prevents matching across material or process-setting boundaries.
+    using Walls = std::multimap<int, Wall>;
+    std::vector<Walls> walls(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        throw_if_canceled();
+        for (const LayerRegion *region : layers[i]->regions()) {
+            if (!region->region().config().stagger_perimeters || region->region().config().zaa_enabled)
+                continue;
+            std::function<void(ExtrusionEntity &)> collect = [&](ExtrusionEntity &entity) {
+                if (auto *collection = dynamic_cast<ExtrusionEntityCollection *>(&entity)) {
+                    for (ExtrusionEntity *child : collection->entities)
+                        collect(*child);
+                    return;
+                }
+                Wall wall;
+                wall.region = region;
+                wall.inset_idx = entity.inset_idx;
+                if (auto *loop = dynamic_cast<ExtrusionLoop *>(&entity)) {
+                    for (ExtrusionPath &path : loop->paths)
+                        wall.paths.push_back(&path);
+                } else if (auto *multi_path = dynamic_cast<ExtrusionMultiPath *>(&entity)) {
+                    for (ExtrusionPath &path : multi_path->paths)
+                        wall.paths.push_back(&path);
+                } else if (auto *path = dynamic_cast<ExtrusionPath *>(&entity))
+                    wall.paths.push_back(path);
+                if (wall.paths.empty() || !std::all_of(wall.paths.begin(), wall.paths.end(), [](const ExtrusionPath *path) {
+                        return path->role() == erPerimeter && !path->z_contoured;
+                    }))
+                    return;
+                for (const ExtrusionPath *path : wall.paths) {
+                    wall.centerlines.push_back(path->polyline.to_polyline());
+                    // Round caps join the pieces of a connected bead, including the
+                    // bookkeeping seam of a closed ring. Butt caps leave a seam notch
+                    // that incorrectly rejects a slightly shifted wall on the next layer.
+                    polygons_append(wall.footprint, offset(path->polyline.to_polyline(), float(scale_(path->width / 2.)),
+                                                           DefaultLineJoinType, DefaultLineMiterLimit, etOpenRound));
+                }
+                wall.footprint = union_(wall.footprint);
+                wall.bounds = get_extents(wall.centerlines);
+                wall.footprint_bounds = get_extents(wall.footprint);
+                walls[i].emplace(region->region().print_object_region_id(), std::move(wall));
+            };
+            for (ExtrusionEntity *entity : region->perimeters.entities)
+                collect(*entity);
+        }
+    }
 
-    for (ExtrusionPath &path : paths) {
-        if (path.role() == erOverhangPerimeter)
-            continue;
-        if (!perimeter_stagger_path_is_safe(perimeter_generator, path))
-            continue;
-        path.polyline = Polyline3(path.polyline.to_polyline(), z_shift);
-        path.z_contoured = true;
-        path.is_staggered = true;
+    auto matching_wall = [](Walls &neighbours, int key, const Wall &wall) -> Wall * {
+        Wall *match = nullptr;
+        const auto range = neighbours.equal_range(key);
+        for (auto it = range.first; it != range.second; ++it) {
+            Wall &other = it->second;
+            // Bead overlap, not identical polygon vertices, connects walls between layers.
+            // Both centerlines must remain within the other's bead footprint. Ambiguous
+            // matches at a wall split/merge stay flat rather than guessing their height.
+            if (other.footprint_bounds.contains(wall.bounds) && wall.footprint_bounds.contains(other.bounds) &&
+                diff_pl(wall.centerlines, other.footprint).empty() && diff_pl(other.centerlines, wall.footprint).empty()) {
+                if (match)
+                    return nullptr;
+                match = &other;
+            }
+        }
+        return match;
+    };
+
+    // Resolve reciprocal neighbours before moving anything. A shortened final layer
+    // must not disable staggering throughout an otherwise ordinary fixed-height print.
+    for (size_t i = 0; i < layers.size(); ++i) {
+        throw_if_canceled();
+        for (auto &[key, wall] : walls[i]) {
+            wall.lower = i > 0 ? matching_wall(walls[i - 1], key, wall) : nullptr;
+            wall.upper = i + 1 < layers.size() ? matching_wall(walls[i + 1], key, wall) : nullptr;
+        }
+    }
+    for (size_t i = 2; i + 1 < layers.size(); ++i) {
+        throw_if_canceled();
+        const Polygons upper_slices = to_polygons(layers[i + 1]->lslices);
+        for (auto &[key, wall] : walls[i]) {
+            // Select by wall depth, never by layer parity or print order. Classic and
+            // Arachne both number the external ring 0, then successive inner rings.
+            if (wall.inset_idx <= 0 || wall.inset_idx % 2 == 0)
+                continue;
+            if (!wall.lower || !wall.upper || wall.lower->upper != &wall || wall.upper->lower != &wall)
+                continue;
+            // Limit the offset by the next layer too, leaving a positive-height cap
+            // for adaptive layers and precise-Z top layers.
+            const double fraction = std::clamp(wall.region->region().config().stagger_perimeters_amount.value * 0.01, 0., 0.9);
+            const double shift = unscale_(coord_t(std::llround(scale_(fraction * std::min(layers[i]->height, layers[i + 1]->height)))));
+            if (shift > 0. && std::all_of(wall.paths.begin(), wall.paths.end(), [shift](const ExtrusionPath *path) {
+                    return path->width >= path->height + shift;
+                }) && diff(wall.footprint, upper_slices).empty())
+                wall.shift = shift;
+        }
+    }
+
+    for (size_t i = 0; i < layers.size(); ++i) {
+        throw_if_canceled();
+        for (auto &[key, wall] : walls[i]) {
+            const double lower_shift = wall.lower ? wall.lower->shift : 0.;
+            for (ExtrusionPath *path : wall.paths) {
+                if (wall.shift > 0.) {
+                    path->polyline = Polyline3(path->polyline.to_polyline(), coord_t(std::llround(scale_(wall.shift))));
+                    path->z_contoured = true;
+                    path->is_staggered = true;
+                }
+                if (std::abs(wall.shift - lower_shift) > EPSILON) {
+                    // Use the existing rounded-bead model at the actual deposited height,
+                    // preserving Arachne's width and any pre-existing flow adjustment.
+                    const Flow flow(path->width, path->height, wall.region->flow(frPerimeter).nozzle_diameter());
+                    const Flow adjusted = flow.with_height(float(path->height + wall.shift - lower_shift));
+                    path->mm3_per_mm *= adjusted.mm3_per_mm() / flow.mm3_per_mm();
+                    path->height = adjusted.height();
+                }
+            }
+        }
     }
 }
 
@@ -611,8 +719,6 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
 
             extrusion_paths_append(paths, *extrusion, role, is_external ? perimeter_generator.ext_perimeter_flow : perimeter_generator.perimeter_flow);
         }
-
-        apply_perimeter_stagger(perimeter_generator, extrusion, paths);
 
         // Append paths to collection.
         if (!paths.empty()) {
@@ -2717,12 +2823,6 @@ void PerimeterGenerator::process_arachne()
         // in the current layer
         double nozzle_diameter = this->print_config->nozzle_diameter.get_at(this->config->outer_wall_filament_id - 1);
         m_lower_slices_polygons = offset(*this->lower_slices, float(scale_(+nozzle_diameter / 2)));
-    }
-
-    // Orca: cache upper layer slices so stagger_perimeters keeps staggered inner walls strictly
-    // inside the next layer's footprint (preventing protrusion through top surfaces or slopes).
-    if (this->upper_slices != nullptr && this->config->stagger_perimeters && !m_spiral_vase) {
-        m_upper_slices_polygons = to_polygons(*this->upper_slices);
     }
 
     Surfaces all_surfaces = this->slices->surfaces;
