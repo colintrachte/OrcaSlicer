@@ -34,8 +34,8 @@ TEST_CASE("Normalized print configuration registry is deterministic", "[Config][
     REQUIRE(registry.at("options").is_array());
 
     // Review gate: intentional registry changes update these two values together.
-    CHECK(registry.at("options").size() == 887);
-    CHECK(fnv1a_64(first) == UINT64_C(14712127099161150434));
+    CHECK(registry.at("options").size() == 926);
+    CHECK(fnv1a_64(first) == UINT64_C(5034461809515993517));
 }
 
 TEST_CASE("Normalized registry preserves representative contracts", "[Config][Registry]")

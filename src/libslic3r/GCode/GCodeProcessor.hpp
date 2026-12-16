@@ -10,14 +10,17 @@
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Point.hpp"
 #include "libslic3r/ExtrusionEntity.hpp"
+#include "libslic3r/Machine.hpp"
 #include "libslic3r/PrintConfig.hpp"
 #include "libslic3r/CustomGCode.hpp"
 #include "libslic3r/MultiNozzleUtils.hpp"
+#include "libslic3r/GCode/ExclusionVolumePathCheck.hpp"
 #include "libslic3r/GCode/MachineFrameTransform.hpp"
 
 #include <cstddef>
 #include <cassert>
 #include <cstdint>
+#include <algorithm>
 #include <array>
 #include <unordered_map>
 #include <utility>
@@ -91,12 +94,12 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         struct Mode
         {
-            float time;
+            double time;
             float prepare_time;
             std::vector<std::pair<CustomGCode::Type, std::pair<float, float>>> custom_gcode_times;
 
             void reset() {
-                time = 0.0f;
+                time = 0.0;
                 prepare_time = 0.0f;
                 custom_gcode_times.clear();
                 custom_gcode_times.shrink_to_fit();
@@ -216,6 +219,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // g-code. Consumed by the print-dispatch nozzle mapping (DevNozzleMappingCtrl) via
         // DevUtilBackend::GetNozzleGroupResult.
         std::shared_ptr<MultiNozzleUtils::NozzleGroupResultBase> nozzle_group_result;
+        // The bounds supplied to first_layer_print_min/max, in print-space mm.
+        std::optional<BoundingBoxf> first_layer_print_bbox;
         float initial_layer_time;
 
         struct SettingsIds
@@ -284,6 +289,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 Vec3d  moment{ Vec3d::Zero() };
                 // Of the mass about the origin along each axis, the sums of m x^2, m y^2 and m z^2.
                 Vec3d second{ Vec3d::Zero() };
+                // And across the axes, the sums of m x y, m x z and m y z.
+                Vec3d cross{ Vec3d::Zero() };
 
                 void add(const Sum &other)
                 {
@@ -291,11 +298,27 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                     volume += other.volume;
                     moment += other.moment;
                     second += other.second;
+                    cross += other.cross;
+                }
+                // The sum of m x x^T.
+                Matrix3d second_moments() const
+                {
+                    Matrix3d sums;
+                    sums << second.x(), cross.x(), cross.y(), cross.x(), second.y(), cross.z(), cross.y(), cross.z(), second.z();
+                    return sums;
+                }
+                void set_second_moments(const Matrix3d &sums)
+                {
+                    second = sums.diagonal();
+                    cross  = Vec3d(sums(0, 1), sums(0, 2), sums(1, 2));
                 }
             };
             // Everything printed up to each layer id, the plate's with brim, raft and supports, and the box it fills.
             std::vector<Sum> printed_up_to_layer;
             BoundingBoxf3    box;
+            // Of a belt print, the box of the moves mapped by the linear part of its G-code back-transform, as a shear would
+            // carry the corners of the box above far past the moves.
+            BoundingBoxf3 belt_box;
             // Of an object, whether it is an assembly.
             bool assembly{ false };
             // Of an object instance, its model object's name and its index among that object's instances.
@@ -303,7 +326,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             int         instance{ -1 };
 
             Sum  total() const { return printed_up_to_layer.empty() ? Sum{} : printed_up_to_layer.back(); }
-            void add(const Sum &sum, const BoundingBoxf3 &extent, size_t layer);
+            void add(const Sum &sum, const BoundingBoxf3 &extent, const BoundingBoxf3 &belt_extent, size_t layer);
+            // Into the model's frame by a belt print's G-code back-transform; mass and volume stay as printed.
+            void transform(const Transform3d &trafo);
         };
 
         std::string filename;
@@ -325,6 +350,17 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<double> extruder_heights;
         //BBS: add toolpath_outside
         bool toolpath_outside;
+        bool exclusion_volume_path_checked { false };
+        bool exclusion_volume_path_conflict { false };
+        bool exclusion_volume_travel_conflict { false };
+        bool exclusion_volume_extrusion_conflict { false };
+        bool exclusion_volume_other_motion_conflict { false };
+        unsigned int exclusion_volume_conflict_gcode_id { 0 };
+        size_t exclusion_volume_conflict_move_id { 0 };
+        EMoveType exclusion_volume_conflict_move_type { EMoveType::Noop };
+        int exclusion_volume_conflict_extruder_id { -1 };
+        size_t exclusion_volume_conflict_region_id { 0 };
+        bool exclusion_volume_conflict_used_unknown_z { false };
         //BBS: add object_label_enabled
         bool label_object_enabled;
         //BBS : extra retraction when change filament,experiment func
@@ -356,7 +392,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<float> filament_costs;
         std::vector<int> filament_vitrification_temperature;
         std::vector<int>   filament_maps;
-        std::vector<int>   limit_filament_maps;
+        // Per filament, bit i is set when extruder i + 1 can't print it.
+        std::vector<uint64_t> limit_filament_maps;
         PrintEstimatedStatistics print_statistics;
         std::vector<CustomGCode::Item> custom_gcode_per_print_z;
         bool spiral_vase_mode;
@@ -411,6 +448,17 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             bed_exclude_area = std::forward<Other>(other).bed_exclude_area;
             wrapping_exclude_area = std::forward<Other>(other).wrapping_exclude_area;
             toolpath_outside = std::forward<Other>(other).toolpath_outside;
+            exclusion_volume_path_checked = other.exclusion_volume_path_checked;
+            exclusion_volume_path_conflict = other.exclusion_volume_path_conflict;
+            exclusion_volume_travel_conflict = other.exclusion_volume_travel_conflict;
+            exclusion_volume_extrusion_conflict = other.exclusion_volume_extrusion_conflict;
+            exclusion_volume_other_motion_conflict = other.exclusion_volume_other_motion_conflict;
+            exclusion_volume_conflict_gcode_id = other.exclusion_volume_conflict_gcode_id;
+            exclusion_volume_conflict_move_id = other.exclusion_volume_conflict_move_id;
+            exclusion_volume_conflict_move_type = other.exclusion_volume_conflict_move_type;
+            exclusion_volume_conflict_extruder_id = other.exclusion_volume_conflict_extruder_id;
+            exclusion_volume_conflict_region_id = other.exclusion_volume_conflict_region_id;
+            exclusion_volume_conflict_used_unknown_z = other.exclusion_volume_conflict_used_unknown_z;
             label_object_enabled = std::forward<Other>(other).label_object_enabled;
             long_retraction_when_cut = std::forward<Other>(other).long_retraction_when_cut;
             timelapse_warning_code = std::forward<Other>(other).timelapse_warning_code;
@@ -444,6 +492,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             filament_change_count_map = std::forward<Other>(other).filament_change_count_map;
             // Keep the SKIPPABLE per-type time on a copied result.
             skippable_part_time = std::forward<Other>(other).skippable_part_time;
+            first_layer_print_bbox = std::forward<Other>(other).first_layer_print_bbox;
             initial_layer_time = std::forward<Other>(other).initial_layer_time;
             belt_tilt_angle = std::forward<Other>(other).belt_tilt_angle;
             belt_z_origin = std::forward<Other>(other).belt_z_origin;
@@ -607,11 +656,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             Total_Cost_Placeholder,
             Total_Wipe_Tower_Cost_Placeholder,
             Total_Wipe_Tower_Filament_Placeholder,
+            Outer_Overhang_Wall,
         };
 
-        static const std::string& reserved_tag(ETags tag) { return s_IsBBLPrinter ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
-        // checks the given gcode for reserved tags and returns true when finding the 1st (which is returned into found_tag) 
-        static bool contains_reserved_tag(const std::string& gcode, std::string& found_tag);
+        static const std::string& reserved_tag(ETags tag, bool bbl_tags) { return bbl_tags ? Reserved_Tags[static_cast<unsigned char>(tag)] : Reserved_Tags_compatible[static_cast<unsigned char>(tag)]; }
         // checks the given gcode for reserved tags and returns true when finding any
         // (the first max_count found tags are returned into found_tag)
         static bool contains_reserved_tags(const std::string& gcode, unsigned int max_count, std::vector<std::string>& found_tag, bool is_bbl_printer);
@@ -622,8 +670,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         static const float Wipe_Width;
         static const float Wipe_Height;
-
-        static bool s_IsBBLPrinter;
 
     private:
         using AxisCoords = std::array<double, 4>;
@@ -648,6 +694,19 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             float feedrate; // mm/s
 
             void reset();
+        };
+
+        // Klipper SAVE_GCODE_STATE: what RESTORE_GCODE_STATE puts back.
+        struct KlipperGCodeState
+        {
+            AxisCoords origin;                     // G92 offsets, mm
+            std::array<bool, 3> axis_origin_known;
+            AxisCoords position;                   // mm, used by RESTORE_GCODE_STATE MOVE=1
+            std::array<bool, 3> axis_position_known;
+            float e_position;                      // E in G-code coordinates at save time, mm
+            EPositioningType global_positioning_type;
+            EPositioningType e_local_positioning_type;
+            float feedrate;                        // mm/s
         };
 
         struct CpColor
@@ -703,6 +762,12 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             float acceleration{ 0.0f }; // mm/s^2
             float max_entry_speed{ 0.0f }; // mm/s
             float safe_feedrate{ 0.0f }; // mm/s
+            float junction_deviation{ 0.0f };
+            float max_mcr_entry_speed_sqr{ 0.0f };
+            float mcr_delta_v2{ 0.0f };
+            // Peak cruise speed squared in effect when this block was planned. Only set on a block
+            // that can accelerate; the delayed blocks after it are seeded from its value.
+            float peak_cruise_v2{ 0.0f };
             Flags flags;
             FeedrateProfile feedrate_profile;
             Trapezoid trapezoid;
@@ -782,6 +847,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             // hard limit for the travel acceleration, to which the firmware will clamp.
             float max_travel_acceleration; // mm/s^2
             float extrude_factor_override_percentage;
+            bool klipper{ false };
+            float minimum_cruise_ratio{ 0.5f };
+            float requested_accel_to_decel{ -1.0f };
+            float klipper_junction_flush{ 1.0f };
+            bool klipper_queue_priming{ true };
             // We accumulate total print time in doubles to reduce the loss of precision
             // while adding big floating numbers with small float numbers.
             double time; // s
@@ -818,6 +888,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             // Merge adjacent buffer entries that target the same move type.
             static AdditionalBuffer merge_adjacent_additional_time_blocks(const AdditionalBuffer& buffer);
 
+            size_t plan_klipper(bool lazy);
+
             // additional_time is attributed to the first block matching target_move_type
             // (EMoveType::Noop matches any block, i.e. the first processed block).
             void calculate_time(GCodeProcessorResult& result, PrintEstimatedStatistics::ETimeMode mode, size_t keep_last_n_blocks = 0, float additional_time = 0.0f, EMoveType target_move_type = EMoveType::Noop, bool is_final = false);
@@ -846,7 +918,16 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
             double role_cache;
             std::map<ExtrusionRole, std::pair<double, double>> filaments_per_role;
 
+            // Tracks how far each filament is retracted behind the nozzle tip (in mm^3),
+            // used on SEMM printers with filament ramming (e.g. Prusa MMU) so cooling,
+            // stamping, and loading moves inside the cooling tube are not counted as extrusion.
+            std::vector<double> filament_retracted_volume;
+            bool recent_toolchange{ false };
+
             void reset();
+
+            void on_toolchange() { recent_toolchange = true; }
+            double apply_retraction_tracking(double extruded_volume, size_t filament_id, double parking_volume, double extra_loading_volume);
 
             void increase_support_caches(double extruded_volume);
             void increase_model_caches(double extruded_volume);
@@ -1044,6 +1125,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
             bool is_active() const { return m_active; }
             bool has_first_vertex() const { return m_first_vertex.has_value(); }
+            // Orca: activate(false) keeps the first vertex; a new export must not inherit it.
+            void reset() { m_active = false; m_first_vertex.reset(); }
         };
 
         // Helper class used to fix the z for color change, pause print and
@@ -1063,18 +1146,34 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                 m_custom_gcode_per_print_z_id = m_result.custom_gcode_per_print_z.size() - 1;
             }
 
-            void update(float height) {
-                if (!m_move_id.has_value() || !m_custom_gcode_per_print_z_id.has_value())
+            // The time pass inserts actual speed moves in front of the moves of its blocks, and the stored
+            // vertex has no block of its own, so it shifts with every insertion made before it.
+            void on_moves_inserted(const std::vector<std::pair<unsigned int, unsigned int>>& id_map) {
+                if (!m_move_id.has_value())
                     return;
+                auto it = std::lower_bound(id_map.begin(), id_map.end(), *m_move_id,
+                                           [](const std::pair<unsigned int, unsigned int>& entry, size_t id) { return entry.first < id; });
+                if (it != id_map.begin()) {
+                    --it;
+                    *m_move_id += it->second - it->first;
+                }
+            }
 
-                const Vec3f position = m_result.moves.back().position;
+            // Returns the index of the move erased from the list, if any.
+            std::optional<size_t> update(float height) {
+                if (!m_move_id.has_value() || !m_custom_gcode_per_print_z_id.has_value())
+                    return std::nullopt;
 
-                GCodeProcessorResult::MoveVertex& move = m_result.moves.emplace_back(m_result.moves[*m_move_id]);
+                const Vec3f  position = m_result.moves.back().position;
+                const size_t erased   = *m_move_id;
+
+                GCodeProcessorResult::MoveVertex& move = m_result.moves.emplace_back(m_result.moves[erased]);
                 move.position = position;
                 move.height = height;
-                m_result.moves.erase(m_result.moves.begin() + *m_move_id);
+                m_result.moves.erase(m_result.moves.begin() + erased);
                 m_result.custom_gcode_per_print_z[*m_custom_gcode_per_print_z_id].print_z = position.z();
                 reset();
+                return erased;
             }
 
             void reset() {
@@ -1176,11 +1275,20 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         AxisCoords m_start_position; // mm
         AxisCoords m_end_position; // mm
         AxisCoords m_origin; // mm
+        std::array<bool, 3> m_axis_position_known { false, false, false };
+        std::array<bool, 3> m_axis_origin_known { true, true, true };
+        bool m_processing_homing_move { false };
+        ExclusionVolumePathChecker m_exclusion_volume_path_checker;
         CachedPosition m_cached_position;
+        // Klipper SAVE_GCODE_STATE states by NAME.
+        std::unordered_map<std::string, KlipperGCodeState> m_klipper_gcode_states;
         bool m_wiping;
         bool m_flushing; // mark a section with real flush
         bool m_virtual_flushing; // mark a section with virtual flush, only for statistics
         bool m_wipe_tower;
+        bool m_track_retracted_filament{ false };
+        float m_parking_position{ 0.0f };
+        float m_extra_loading_move{ 0.0f };
         // Current-section SKIPPABLE state. Set by process_tags when inside a SKIPPABLE_* region;
         // stamped onto each TimeBlock. The shipping time_lapse_gcode template emits SKIPPABLE_*
         // widely, so these commonly go active (true / stTimelapse) and stamp blocks on most slices.
@@ -1249,10 +1357,24 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // pre-machine-frame (build-volume) frame.
         MachineFrameTransform m_machine_frame_transform;
         bool                  m_belt_printer{ false };
+        // Of a belt print, the linear part of its G-code back-transform, for the boxes of the masses.
+        std::optional<Matrix3d> m_belt_linear;
 
         unsigned int m_line_id;
         unsigned int m_last_line_id;
         float m_feedrate; // mm/s
+        // Orca: Bambu Lab firmware runs a G2/G3 as one smooth arc. While process_G2_G3() times such an arc as
+        // chords, this describes it, so the chords take the arc's own speed limit and neither meet each other
+        // nor the moves around the arc at jerk limited corners.
+        struct SmoothArc
+        {
+            float radius; // mm
+            Vec3f start_tangent;
+            Vec3f end_tangent;
+            bool first_chord;
+            bool last_chord;
+        };
+        std::optional<SmoothArc> m_smooth_arc;
         float m_width; // mm
         float m_height; // mm
         float m_forced_width; // mm
@@ -1268,6 +1390,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         std::vector<unsigned char> m_last_filament_id;
         std::vector<unsigned char> m_filament_id;
         unsigned char m_extruder_id;
+        // Number of the last T command, even one naming a tool with no filament; -1 before any.
+        int m_selected_tool{-1};
+        bool m_is_imex{false};
         // Cached get_machine_config_idx() value; its inputs (active extruder + recorder occupancy)
         // change only on filament-change events, where it is recomputed.
         int m_machine_config_idx{0};
@@ -1284,10 +1409,17 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         unsigned int m_layer_id;
         CpColor m_cp_color;
         SeamsDetector m_seams_detector;
+        // Orca: an outer wall tagged in the G-code starts on the next printing move
+        // (docs/HLSD/overhang-seam-preview.md).
+        bool m_outer_overhang_pending{false};
+        // Orca: the seam detector candidate is such a wall, so "Overhang wall" counts as "Outer wall".
+        bool m_outer_overhang_candidate{false};
         OptionsZCorrector m_options_z_corrector;
         size_t m_last_default_color_id;
         bool m_detect_layer_based_on_tag {false};
         int m_seams_count;
+        // Not cleared by reset(): G-code export and the cooling buffer both call it after setting this.
+        Machine m_machine{Machine::from_bambu_flag(true)};
         bool m_measure_g29_time {false};
         bool m_g29_time_added {false};
         bool m_single_extruder_multi_material;
@@ -1325,6 +1457,15 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         static unsigned int s_result_id;
 
     public:
+        struct PositionState
+        {
+            Vec3d position { Vec3d::Zero() };
+            std::array<bool, 3> axis_known { false, false, false };
+
+            bool has_known_xy() const { return axis_known[X] && axis_known[Y]; }
+            bool has_known_z() const { return axis_known[Z]; }
+        };
+
         GCodeProcessor();
         void init_filament_maps_and_nozzle_type_when_import_only_gcode();
         // Reprocessing an already-generated g-code (from-previous / imported g-code) does not rebuild
@@ -1342,6 +1483,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
                                               const std::vector<int>      &filament_map,
                                               const std::vector<std::set<int>>& unprintable_filament_types );
         void apply_config(const PrintConfig& config);
+        void configure_exclusion_volume_path_check(const PrintConfig &config);
         void set_print(Print* print) { m_print = print; }
         // Locates extrusions in the objects and bodies it numbers, those objects listed beforehand.
         void set_mass_locator(MassLocator locator, std::vector<GCodeProcessorResult::ObjectMass> objects)
@@ -1358,7 +1500,6 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         DynamicConfig export_config_for_render() const;
 
-        void enable_stealth_time_estimator(bool enabled);
         bool is_stealth_time_estimator_enabled() const {
             return m_time_processor.machines[static_cast<size_t>(PrintEstimatedStatistics::ETimeMode::Stealth)].enabled;
         }
@@ -1368,6 +1509,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         const GCodeProcessorResult& get_result() const { return m_result; }
         GCodeProcessorResult& result() { return m_result; }
         GCodeProcessorResult&& extract_result() { return std::move(m_result); }
+        PositionState get_current_position() const;
 
         // Load a G-code into a stand-alone G-code viewer.
         // throws CanceledException through print->throw_if_canceled() (sent by the caller as callback).
@@ -1383,7 +1525,7 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         void process_buffer(const std::string& buffer);
         void finalize(bool post_process);
 
-        float get_time(PrintEstimatedStatistics::ETimeMode mode) const;
+        double get_time(PrintEstimatedStatistics::ETimeMode mode) const;
         float get_prepare_time(PrintEstimatedStatistics::ETimeMode mode) const;
         std::string get_time_dhm(PrintEstimatedStatistics::ETimeMode mode) const;
         std::vector<std::pair<CustomGCode::Type, std::pair<float, float>>> get_custom_gcode_times(PrintEstimatedStatistics::ETimeMode mode, bool include_remaining) const;
@@ -1396,8 +1538,11 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         // Orca: if true, only change new layer if ETags::Layer_Change occurs
         // otherwise when we got a lift of z during extrusion, a new layer will be added
         void detect_layer_based_on_tag(bool enabled) { m_detect_layer_based_on_tag = enabled; }
+        const Machine& machine() const { return m_machine; }
+        void set_machine(const Machine& machine) { m_machine = machine; }
 
     private:
+        const std::string& machine_tag(ETags tag) const { return reserved_tag(tag, m_machine.is_bambu()); }
         void register_commands();
         void apply_config(const DynamicPrintConfig& config);
         void apply_config_simplify3d(const std::string& filename);
@@ -1426,6 +1571,9 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
         void process_G1(const std::array<std::optional<double>, 4>& axes = { std::nullopt, std::nullopt, std::nullopt, std::nullopt },
             const std::optional<double>& feedrate = std::nullopt, G1DiscretizationOrigin origin = G1DiscretizationOrigin::G1,
             const std::optional<unsigned int>& remaining_internal_g1_lines = std::nullopt);
+        void update_position_known_from_move(const std::array<std::optional<double>, 4> &axes, G1DiscretizationOrigin origin);
+        void update_position_known_from_move(const GCodeReader::GCodeLine &line);
+        void update_exclusion_volume_path_check_result();
 
         // Arc Move
         void process_G2_G3(const GCodeReader::GCodeLine& line, bool clockwise);
@@ -1480,6 +1628,8 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Set extruder temperature
         void process_M104(const GCodeReader::GCodeLine& line);
+        // Store the nozzle temperature an M104 or M109 sets for the tool its T names
+        void set_nozzle_temperature(const GCodeReader::GCodeLine& line, float temperature);
 
         // Process virtual command of M104, in order to help gcodeviewer work
         void process_VM104(const GCodeReader::GCodeLine& line);
@@ -1534,6 +1684,10 @@ inline constexpr float DEFAULT_FILAMENT_DENSITY = 1.245f;
 
         // Klipper SET_VELOCITY_LIMIT
         void process_SET_VELOCITY_LIMIT(const GCodeReader::GCodeLine& line);
+
+        // Klipper SAVE_GCODE_STATE / RESTORE_GCODE_STATE
+        void process_SAVE_GCODE_STATE(const GCodeReader::GCodeLine& line);
+        void process_RESTORE_GCODE_STATE(const GCodeReader::GCodeLine& line);
 
         // Set extrude factor override percentage
         void process_M221(const GCodeReader::GCodeLine& line);
