@@ -73,7 +73,8 @@ static coordf_t compute_slice_z(PrintObject* print_object, size_t i_layer, coord
         return 0.5 * (lo + hi);
     }
 
-    coordf_t slice_z = lo + z_offset;
+    // A precise-Z cap or adaptive layer can be shorter than the configured contouring offset.
+    const coordf_t slice_z = lo + std::clamp(z_offset, coordf_t(0), hi - lo);
     if ((slice_z < lo && !is_approx(slice_z, lo)) || (slice_z > hi && !is_approx(slice_z, hi))) {
         throw RuntimeError("Bad min Z value");
     }

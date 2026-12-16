@@ -3233,6 +3233,13 @@ StringObjectException Print::validate(std::vector<StringObjectException> *warnin
                    }
                 }
 
+                if (m_default_region_config.stagger_perimeters && m_default_region_config.stagger_perimeters_amount.value > 0. &&
+                    m_default_region_config.wall_sequence == WallSequence::OddEven && m_default_region_config.outermost_wall_control &&
+                    m_default_region_config.wall_loops >= 3 && !m_default_region_config.zaa_enabled &&
+                    !m_config.belt_printer && !m_config.spiral_mode)
+                    warn(L("With Brick layers and Odd-Even wall order, Outermost wall control prints the outer wall next to an already raised inner wall. "
+                           "Disable Outermost wall control to print the outer wall first."), "outermost_wall_control");
+
                 // check minimum walls
                 if (m_default_region_config.wall_loops < 3 &&
                         (m_default_region_config.wall_sequence == WallSequence::OddEven ||

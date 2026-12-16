@@ -118,7 +118,20 @@ public:
     std::vector<std::pair<FuzzySkinConfig, ExPolygons>> regions_by_fuzzify;
     // Area resting on the layer below, where fuzzy skin is allowed. Unset means no restriction.
     std::optional<ExPolygons>                       fuzzy_supported_area;
-    
+
+    // Orca: 2D footprint of wave-overhang extrusions emitted by this generator
+    // (union of the areas filled by the WaveOverhangs algorithm). Picked up by
+    // LayerRegion::make_perimeters and written to Layer::wave_overhang_floor_polygons
+    // so detect_surfaces_type() can promote stInternal -> stBottomBridge above.
+    Polygons                                        out_wave_overhang_floor_polygons;
+
+    // Orca: 2D footprint of wave-overhang extrusions (union of filled_area)
+    // written unconditionally whenever wave paths generated in this region.
+    // Picked up by LayerRegion::make_perimeters and stashed in
+    // Layer::wave_overhang_covered_polygons for the support pipeline to
+    // subtract when support_remaining_areas_after_wave_overhangs is on.
+    Polygons                                        out_wave_overhang_covered_polygons;
+
     PerimeterGenerator(
         // Input:
         const SurfaceCollection*    slices,
@@ -162,7 +175,6 @@ public:
     //BBS
     double      smaller_width_ext_mm3_per_mm()   const { return m_ext_mm3_per_mm_smaller_width; }
     Polygons    lower_slices_polygons() const { return m_lower_slices_polygons; }
-    Polygons    upper_slices_polygons() const { return m_upper_slices_polygons; }
     // ORCA: the slices less the slivers the wall generator prints nothing for, so they never count as support.
     ExPolygons  printable_slices(const ExPolygons &slices) const;
     // ORCA: whether this layer prints its outer walls first for the brim, see brim_puts_outer_walls_first().
@@ -188,14 +200,15 @@ private:
     //BBS
     double      m_ext_mm3_per_mm_smaller_width;
     Polygons    m_lower_slices_polygons;
-    // Orca: cached upper_slices offset by half the nozzle diameter, used by stagger_perimeters
-    // to avoid staggering inner walls under a top surface (mirrors m_lower_slices_polygons).
-    Polygons    m_upper_slices_polygons;
 };
 
 // ORCA: a brim against the outer walls makes the first layer print them first, whatever the wall sequence, so the
 // brim runs straight on into the outer wall. Auto, ear and painted brims may leave the outer walls bare.
 bool brim_puts_outer_walls_first(BrimType brim_type, double brim_width);
+
+// Resolve stagger candidates against the actual walls on adjacent layers, then adjust
+// entry and cap flow to the distance from the previous deposited wall surface.
+void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void()> &throw_if_canceled);
 
 }
 

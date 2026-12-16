@@ -34,8 +34,8 @@ TEST_CASE("Normalized print configuration registry is deterministic", "[Config][
     REQUIRE(registry.at("options").is_array());
 
     // Review gate: intentional registry changes update these two values together.
-    CHECK(registry.at("options").size() == 926);
-    CHECK(fnv1a_64(first) == UINT64_C(5034461809515993517));
+    CHECK(registry.at("options").size() == 965);
+    CHECK(fnv1a_64(first) == UINT64_C(15020997597807091202));
 }
 
 TEST_CASE("Normalized registry preserves representative contracts", "[Config][Registry]")
@@ -54,6 +54,12 @@ TEST_CASE("Normalized registry preserves representative contracts", "[Config][Re
     CHECK(wall_loops.at("type") == "int");
     CHECK(wall_loops.at("default") == "2");
     CHECK(wall_loops.at("bounds").at("min") == 0);
+
+    const auto &amount = find_option("stagger_perimeters_amount");
+    CHECK(amount.at("bounds").at("min") == 0);
+    CHECK(amount.at("bounds").at("max") == 90);
+    CHECK(find_option("wave_overhangs").at("default") == "0");
+    CHECK(find_option("wave_overhangs_instead_of_bridges").at("default") == "0");
 
     const nlohmann::json &support_type = find_option("support_type");
     CHECK(support_type.at("type") == "enum");

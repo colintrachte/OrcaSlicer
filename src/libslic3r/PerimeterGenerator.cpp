@@ -13,10 +13,13 @@
 #include "Point.hpp"
 #include "Flow.hpp"
 #include "PrintConfig.hpp"
+#include "Print.hpp"
 #include "ShortestPath.hpp"
 #include "Surface.hpp"
 #include "VariableWidth.hpp"
 #include "Arachne/WallToolPaths.hpp"
+#include "WaveOverhangs/WaveOverhangs.hpp"
+#include "WaveOverhangs/AndersonsGenerator.hpp"
 #include "Geometry/ConvexHull.hpp"
 #include "ExPolygonCollection.hpp"
 #include "Geometry.hpp"
@@ -129,27 +132,34 @@ static bool detect_steep_overhang(const PrintRegionConfig *config,
     return false;
 }
 
-static void reorder_oddeven_loops(std::vector<int>& even_odd, LoopSequence sequense, int loops_count, int outer_walls) {
-    int _loops_semicount = loops_count / 2;
-    switch (sequense) {
-    case LoopSequence::InwardOutward:
-        for (int _il = 0; _il <= loops_count; _il++) {
-            even_odd[_il] = (_loops_semicount >= _il) ? _il * 2 + outer_walls : -outer_walls - 1 - (loops_count - _il) * 2;
-        }
-        break;
-    case LoopSequence::InwardInward:
-        for (int _il = 0; _il <= loops_count; _il++) {
-            even_odd[_il] = (_loops_semicount >= _il) ? _il * 2 + outer_walls : -outer_walls - 1 - (_il - _loops_semicount - 1) * 2;
-        }
-        break;
-    case LoopSequence::OutwardOutward:
-        for (int _il = 0; _il <= loops_count; _il++) {
-            even_odd[_il] = (_loops_semicount >= _il) ? (_loops_semicount - _il) * 2 + outer_walls : -outer_walls - 1 - (loops_count - _il) * 2;
-        }
-        break;
-    }
-}
+// Fills even_odd (sized loop_number + 1) with the inset indices of the walls in the order odd-even prints them. The
+// first pass lays every other wall and the second fills the gaps between them; a wall of the second pass is stored
+// negated. With outermost wall control (outer_walls == 1) the outer wall is left out of both passes: its slot keeps
+// the 0 it was initialised with, so it prints last.
+// The first pass normally starts at the first wall it orders. With staggered perimeters the odd insets are raised
+// by the selected fraction of a layer, so the first pass takes the even insets instead, and a raised wall is never laid before the
+// walls beside it. A single inner wall stays in the first pass either way.
+static void reorder_oddeven_loops(std::vector<int>& even_odd, LoopSequence sequence, int loop_number, int outer_walls, bool staggered)
+{
+    const int first_parity = (staggered && loop_number > outer_walls) ? 0 : outer_walls % 2;
+    std::vector<int> first, second;
+    for (int inset = outer_walls; inset <= loop_number; ++inset)
+        (inset % 2 == first_parity ? first : second).push_back(inset);
+    // A negated inset 0 would read as a first pass wall. It cannot happen: inset 0 is either left out (outer_walls 1)
+    // or even, and the first pass then takes the even insets.
+    assert(second.empty() || second.front() > 0);
 
+    if (sequence == LoopSequence::OutwardOutward)
+        std::reverse(first.begin(), first.end());
+    if (sequence != LoopSequence::InwardInward)
+        std::reverse(second.begin(), second.end());
+
+    size_t slot = 0;
+    for (int inset : first)
+        even_odd[slot++] = inset;
+    for (int inset : second)
+        even_odd[slot++] = -inset;
+}
 
 static ExtrusionEntityCollection traverse_loops(const PerimeterGenerator &perimeter_generator, const PerimeterGeneratorLoops &loops, ThickPolylines &thin_walls,
     bool &steep_overhang_contour, bool &steep_overhang_hole)
@@ -433,39 +443,148 @@ struct PerimeterGeneratorArachneExtrusion
     bool is_contour = false;
 };
 
-// Orca: stagger_perimeters ("brick layers"). Only inner-wall rings (inset_idx > 0) on layers past
-// the first couple (bed adhesion) are eligible; the outer wall is left untouched for dimensional
-// accuracy and surface finish. A ring is only staggered where it is fully covered by the layer
-// above - if any part of it isn't (a slope, or the object's topmost layer, where upper_slices is
-// empty), that whole path is left flat, since staggering it there would poke through or under a
-// visible top surface (the documented failure mode of prior staggered-perimeter attempts).
-static bool perimeter_stagger_path_is_safe(const PerimeterGenerator &perimeter_generator, const ExtrusionPath &path)
+// Orca: brick layers offsets alternate inner-wall rings, maintaining that phase on
+// successive layers so neighbouring rings interlock and each ring keeps its normal pitch.
+// Both Classic (loop.depth) and Arachne supply inset_idx. First layers and outer walls
+// stay flat. Whole connected extrusions move together, keeping their 3D endpoints joined.
+void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void()> &throw_if_canceled)
 {
-    Polygons upper_polygons = perimeter_generator.upper_slices_polygons();
-    if (upper_polygons.empty())
-        return false;
-    Polylines remaining = diff_pl(Polylines{ path.polyline.to_polyline() }, upper_polygons);
-    return remaining.empty();
-}
-
-static void apply_perimeter_stagger(const PerimeterGenerator &perimeter_generator, const Arachne::ExtrusionLine *extrusion, ExtrusionPaths &paths)
-{
-    if (!perimeter_generator.config->stagger_perimeters || extrusion->inset_idx == 0 || perimeter_generator.layer_id < 2)
+    if (layers.size() < 4 || std::none_of(layers.begin(), layers.end(), [](const Layer *layer) {
+            return std::any_of(layer->regions().begin(), layer->regions().end(),
+                [](const LayerRegion *region) { return region->region().config().stagger_perimeters.value; });
+        }))
         return;
-    // Alternate which parity of layer gets the raised half of the ring, so consecutive layers'
-    // inner-wall seams offset like brick coursing instead of stacking straight up.
-    if (perimeter_generator.layer_id % 2 != 0)
+    const PrintConfig &print_config = layers.front()->object()->print()->config();
+    if (print_config.belt_printer || print_config.spiral_mode)
         return;
 
-    const coord_t z_shift = scale_(perimeter_generator.layer_height / 2.0);
-    for (ExtrusionPath &path : paths) {
-        if (path.role() == erOverhangPerimeter)
-            continue;
-        if (!perimeter_stagger_path_is_safe(perimeter_generator, path))
-            continue;
-        path.polyline = Polyline3(path.polyline.to_polyline(), z_shift);
-        path.z_contoured = true;
-        path.is_staggered = true;
+    struct Wall {
+        std::vector<ExtrusionPath *> paths;
+        const LayerRegion *region;
+        Polylines centerlines;
+        Polygons footprint;
+        BoundingBox bounds;
+        BoundingBox footprint_bounds;
+        int inset_idx = -1;
+        Wall *lower = nullptr;
+        Wall *upper = nullptr;
+        double shift = 0.;
+    };
+    // Region identity prevents matching across material or process-setting boundaries.
+    using Walls = std::multimap<int, Wall>;
+    std::vector<Walls> walls(layers.size());
+    for (size_t i = 0; i < layers.size(); ++i) {
+        throw_if_canceled();
+        for (const LayerRegion *region : layers[i]->regions()) {
+            if (!region->region().config().stagger_perimeters || region->region().config().zaa_enabled)
+                continue;
+            std::function<void(ExtrusionEntity &)> collect = [&](ExtrusionEntity &entity) {
+                if (auto *collection = dynamic_cast<ExtrusionEntityCollection *>(&entity)) {
+                    for (ExtrusionEntity *child : collection->entities)
+                        collect(*child);
+                    return;
+                }
+                Wall wall;
+                wall.region = region;
+                wall.inset_idx = entity.inset_idx;
+                if (auto *loop = dynamic_cast<ExtrusionLoop *>(&entity)) {
+                    for (ExtrusionPath &path : loop->paths)
+                        wall.paths.push_back(&path);
+                } else if (auto *multi_path = dynamic_cast<ExtrusionMultiPath *>(&entity)) {
+                    for (ExtrusionPath &path : multi_path->paths)
+                        wall.paths.push_back(&path);
+                } else if (auto *path = dynamic_cast<ExtrusionPath *>(&entity))
+                    wall.paths.push_back(path);
+                if (wall.paths.empty() || !std::all_of(wall.paths.begin(), wall.paths.end(), [](const ExtrusionPath *path) {
+                        return path->role() == erPerimeter && !path->z_contoured;
+                    }))
+                    return;
+                for (const ExtrusionPath *path : wall.paths) {
+                    wall.centerlines.push_back(path->polyline.to_polyline());
+                    // Round caps join the pieces of a connected bead, including the
+                    // bookkeeping seam of a closed ring. Butt caps leave a seam notch
+                    // that incorrectly rejects a slightly shifted wall on the next layer.
+                    polygons_append(wall.footprint, offset(path->polyline.to_polyline(), float(scale_(path->width / 2.)),
+                                                           DefaultLineJoinType, DefaultLineMiterLimit, etOpenRound));
+                }
+                wall.footprint = union_(wall.footprint);
+                wall.bounds = get_extents(wall.centerlines);
+                wall.footprint_bounds = get_extents(wall.footprint);
+                walls[i].emplace(region->region().print_object_region_id(), std::move(wall));
+            };
+            for (ExtrusionEntity *entity : region->perimeters.entities)
+                collect(*entity);
+        }
+    }
+
+    auto matching_wall = [](Walls &neighbours, int key, const Wall &wall) -> Wall * {
+        Wall *match = nullptr;
+        const auto range = neighbours.equal_range(key);
+        for (auto it = range.first; it != range.second; ++it) {
+            Wall &other = it->second;
+            // Bead overlap, not identical polygon vertices, connects walls between layers.
+            // Both centerlines must remain within the other's bead footprint. Ambiguous
+            // matches at a wall split/merge stay flat rather than guessing their height.
+            if (other.footprint_bounds.contains(wall.bounds) && wall.footprint_bounds.contains(other.bounds) &&
+                diff_pl(wall.centerlines, other.footprint).empty() && diff_pl(other.centerlines, wall.footprint).empty()) {
+                if (match)
+                    return nullptr;
+                match = &other;
+            }
+        }
+        return match;
+    };
+
+    // Resolve reciprocal neighbours before moving anything. A shortened final layer
+    // must not disable staggering throughout an otherwise ordinary fixed-height print.
+    for (size_t i = 0; i < layers.size(); ++i) {
+        throw_if_canceled();
+        for (auto &[key, wall] : walls[i]) {
+            wall.lower = i > 0 ? matching_wall(walls[i - 1], key, wall) : nullptr;
+            wall.upper = i + 1 < layers.size() ? matching_wall(walls[i + 1], key, wall) : nullptr;
+        }
+    }
+    for (size_t i = 2; i + 1 < layers.size(); ++i) {
+        throw_if_canceled();
+        const Polygons upper_slices = to_polygons(layers[i + 1]->lslices);
+        for (auto &[key, wall] : walls[i]) {
+            // Select by wall depth, never by layer parity or print order. Classic and
+            // Arachne both number the external ring 0, then successive inner rings.
+            if (wall.inset_idx <= 0 || wall.inset_idx % 2 == 0)
+                continue;
+            if (!wall.lower || !wall.upper || wall.lower->upper != &wall || wall.upper->lower != &wall)
+                continue;
+            // Limit the offset by the next layer too, leaving a positive-height cap
+            // for adaptive layers and precise-Z top layers.
+            const double fraction = std::clamp(wall.region->region().config().stagger_perimeters_amount.value * 0.01, 0., 0.9);
+            const double shift = unscale_(coord_t(std::llround(scale_(fraction * std::min(layers[i]->height, layers[i + 1]->height)))));
+            if (shift > 0. && std::all_of(wall.paths.begin(), wall.paths.end(), [shift](const ExtrusionPath *path) {
+                    return path->width >= path->height + shift;
+                }) && diff(wall.footprint, upper_slices).empty())
+                wall.shift = shift;
+        }
+    }
+
+    for (size_t i = 0; i < layers.size(); ++i) {
+        throw_if_canceled();
+        for (auto &[key, wall] : walls[i]) {
+            const double lower_shift = wall.lower ? wall.lower->shift : 0.;
+            for (ExtrusionPath *path : wall.paths) {
+                if (wall.shift > 0.) {
+                    path->polyline = Polyline3(path->polyline.to_polyline(), coord_t(std::llround(scale_(wall.shift))));
+                    path->z_contoured = true;
+                    path->is_staggered = true;
+                }
+                if (std::abs(wall.shift - lower_shift) > EPSILON) {
+                    // Use the existing rounded-bead model at the actual deposited height,
+                    // preserving Arachne's width and any pre-existing flow adjustment.
+                    const Flow flow(path->width, path->height, wall.region->flow(frPerimeter).nozzle_diameter());
+                    const Flow adjusted = flow.with_height(float(path->height + wall.shift - lower_shift));
+                    path->mm3_per_mm *= adjusted.mm3_per_mm() / flow.mm3_per_mm();
+                    path->height = adjusted.height();
+                }
+            }
+        }
     }
 }
 
@@ -639,8 +758,6 @@ static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& p
 
             extrusion_paths_append(paths, *extrusion, role, is_external ? perimeter_generator.ext_perimeter_flow : perimeter_generator.perimeter_flow);
         }
-
-        apply_perimeter_stagger(perimeter_generator, extrusion, paths);
 
         // Append paths to collection.
         if (!paths.empty()) {
@@ -1472,32 +1589,378 @@ std::tuple<std::vector<ExtrusionPaths>, Polygons> generate_extra_perimeters_over
     return {extra_perims, diff(inset_overhang_area, inset_overhang_area_left_unfilled)};
 }
 
-void PerimeterGenerator::apply_extra_perimeters(ExPolygons &infill_area, const ExPolygon &surface)
+// Thin wrapper around WaveOverhangs::generate(). Matches the signature/return of
+// generate_extra_perimeters_over_overhangs() so the call site can swap between them based on
+// the wave_overhangs flag. The underlying WaveOverhangs::generate() already tags the returned
+// ExtrusionPaths with `wave_overhang = true`, so we just forward the result here.
+static std::tuple<std::vector<ExtrusionPaths>, Polygons> generate_wave_overhang_paths(
+    ExPolygons               infill_area,
+    const Polygons          &lower_slices_polygons,
+    int                      perimeter_count,
+    int                      additional_shell_count_override,
+    const PrintRegionConfig &region_config,
+    const Flow              &overhang_flow,
+    double                   scaled_resolution)
 {
-    if (!m_spiral_vase && this->lower_slices != nullptr && this->config->detect_overhang_wall && this->config->extra_perimeters_on_overhangs &&
+    WaveOverhangs::CommonParams params;
+    params.perimeter_count        = perimeter_count;
+    params.additional_shell_count = std::max(0, additional_shell_count_override);
+    params.line_spacing           = region_config.wave_overhang_line_spacing.value;
+    params.line_width             = overhang_flow.nozzle_diameter();  // Always match nozzle; line_width != nozzle has no sensible regime in air.
+    params.overhang_flow          = overhang_flow;
+    params.scaled_resolution      = scaled_resolution;
+    params.spacing_mode           = (region_config.wave_overhang_spacing_mode == wosmProgressive)
+                                        ? WaveOverhangs::SpacingMode::Progressive
+                                        : WaveOverhangs::SpacingMode::Uniform;
+    switch (region_config.wave_overhang_seam_mode.value) {
+    case woseAligned: params.seam_mode = WaveOverhangs::SeamMode::Aligned; break;
+    case woseRandom:  params.seam_mode = WaveOverhangs::SeamMode::Random;  break;
+    case woseAlternating:
+    default:          params.seam_mode = WaveOverhangs::SeamMode::Alternating; break;
+    }
+    params.min_length_mm        = region_config.wave_overhang_min_length.value;
+    params.max_iterations       = region_config.wave_overhang_max_iterations.value;
+    params.perimeter_overlap    = region_config.wave_overhang_perimeter_overlap.value;
+    params.minimum_wave_width   = region_config.wave_overhang_minimum_width.value;
+    params.pattern              = region_config.wave_overhang_pattern.value;
+    params.min_new_area         = region_config.wave_overhang_min_new_area.value;
+    params.use_instead_of_bridges = region_config.wave_overhangs_instead_of_bridges.value;
+    params.corner_taper_enable    = region_config.wave_overhang_corner_taper_enable.value;
+    params.line_spacing_corner    = region_config.wave_overhang_line_spacing_corner.value;
+    params.corner_taper_distance  = region_config.wave_overhang_corner_taper_distance.value;
+    params.corner_angle_threshold = region_config.wave_overhang_corner_angle_threshold.value;
+
+    // wave_overhang_min_angle is intentionally NOT enforced here. The incoming
+    // overhang region has already been classified as erOverhangPerimeter upstream
+    // by Orca's detect_overhang_wall + overhang_reverse_threshold pipeline, which
+    // is the authoritative slope filter. Any local re-threshold we tried here
+    // (layer_height * tan(angle) envelope) was over-eager and rejected every
+    // legitimate overhang strip, because by construction the strip extends
+    // roughly one layer-height beyond the support. The config key is kept for
+    // profile compatibility and potential future use; see tooltip.
+    if (infill_area.empty())
+        return { {}, {} };
+
+    WaveOverhangs::AndersonsGenerator gen;
+    WaveOverhangs::GenerateResult res = gen.generate(infill_area, lower_slices_polygons, params);
+    return { std::move(res.paths), std::move(res.residual) };
+}
+
+// Replace any entity in `src` whose inset_idx >= preserve_outer_count AND whose bbox
+// overlaps `clip_region` by the diff of its polyline against clip_region. Entities with
+// inset_idx < preserve_outer_count are left alone (used to keep the outer N normal
+// perimeters intact at the model boundary). Closed loops that get cut become
+// ExtrusionMultiPaths; per-path role / width / height / mm³-per-mm are preserved.
+static ExtrusionEntityCollection clip_inner_perimeters_in_zone(const ExtrusionEntityCollection &src,
+                                                               const Polygons                  &clip_region,
+                                                               int                              preserve_outer_count)
+{
+    ExtrusionEntityCollection out;
+    out.no_sort = src.no_sort;
+    if (clip_region.empty()) {
+        out.append(src.entities);
+        return out;
+    }
+    BoundingBox clip_bbox = get_extents(clip_region);
+    clip_bbox.offset(SCALED_EPSILON);
+
+    auto disjoint = [&](const ExtrusionEntity *e) {
+        Points pts;
+        e->collect_points(pts);
+        if (pts.empty())
+            return true;
+        BoundingBox b(pts);
+        return !clip_bbox.overlap(b);
+    };
+
+    auto clip_paths = [&](const ExtrusionPaths &src_paths, ExtrusionPaths &dst_paths) {
+        dst_paths.reserve(dst_paths.size() + src_paths.size());
+        for (const ExtrusionPath &p : src_paths) {
+            // Orca: ExtrusionPath stores a Polyline3; clip in 2D and lift back below.
+            Polylines kept = diff_pl(Polylines{p.polyline.to_polyline()}, clip_region);
+            // Retract each kept polyline's endpoints by half a line-width. diff_pl cuts
+            // the wall centerline exactly at the clip boundary, but the physical extrusion
+            // footprint extends ~half a line-width past the centerline endpoint as a
+            // rounded cap - which was poking into the wave area as visible overlap.
+            // Shortening the centerline by half a width pulls those caps back so they end
+            // right at the clip boundary, matching the wave's extrusion edge cleanly.
+            const double half_w = scale_(double(p.width) * 0.5);
+            // Polylines shorter than 2 * half_w would be drained past empty by the
+            // chained clip_start + clip_end below: Polyline::clip_end pop_backs without
+            // re-checking emptiness on every iteration and underflows its remove_after_index
+            // counter (size_t), which surfaces non-deterministically as bad_alloc or
+            // length_error in a sibling allocation under TBB. Skip those polylines and
+            // re-check size between the two clip calls.
+            const double cap_drain_length = 2.0 * half_w + double(SCALED_EPSILON);
+            for (Polyline &pl : kept) {
+                if (pl.points.size() < 2)
+                    continue;
+                if (half_w > 0. && pl.length() <= cap_drain_length)
+                    continue;
+                pl.clip_start(half_w);
+                if (pl.points.size() < 2)
+                    continue;
+                pl.clip_end(half_w);
+                if (pl.points.size() < 2)
+                    continue;
+                ExtrusionPath np(p);
+                np.polyline = Polyline3(pl);
+                dst_paths.emplace_back(std::move(np));
+            }
+        }
+    };
+
+    for (const ExtrusionEntity *ent : src.entities) {
+        if (!ent)
+            continue;
+        // Preserve the outer N *numbered* perimeters (inset_idx 0..N-1) intact. Entities
+        // with inset_idx = -1 are gap-fill / thin-wall / uncategorised extrusions; those
+        // fall through to the normal clip so anything of theirs inside the wave-covered
+        // overhang gets carved out just like inner perimeters.
+        if (ent->inset_idx >= 0 && ent->inset_idx < preserve_outer_count) {
+            out.append(*ent);
+            continue;
+        }
+        if (disjoint(ent)) {
+            out.append(*ent);
+            continue;
+        }
+        if (const ExtrusionLoop *loop = dynamic_cast<const ExtrusionLoop*>(ent)) {
+            ExtrusionPaths kept_paths;
+            clip_paths(loop->paths, kept_paths);
+            if (kept_paths.empty())
+                continue;
+            ExtrusionMultiPath mp(std::move(kept_paths));
+            mp.inset_idx = ent->inset_idx;
+            out.append(std::move(mp));
+        } else if (const ExtrusionMultiPath *mp = dynamic_cast<const ExtrusionMultiPath*>(ent)) {
+            ExtrusionPaths kept_paths;
+            clip_paths(mp->paths, kept_paths);
+            if (kept_paths.empty())
+                continue;
+            ExtrusionMultiPath new_mp(std::move(kept_paths));
+            new_mp.inset_idx = ent->inset_idx;
+            out.append(std::move(new_mp));
+        } else if (const ExtrusionPath *path = dynamic_cast<const ExtrusionPath*>(ent)) {
+            Polylines kept = diff_pl(Polylines{path->polyline.to_polyline()}, clip_region);
+            for (Polyline &pl : kept) {
+                if (pl.points.size() < 2)
+                    continue;
+                ExtrusionPath np(*path);
+                np.polyline = Polyline3(pl);
+                np.inset_idx = ent->inset_idx;
+                out.append(std::move(np));
+            }
+        } else if (const ExtrusionEntityCollection *coll = dynamic_cast<const ExtrusionEntityCollection*>(ent)) {
+            // Recurse into nested collections (Arachne occasionally wraps groups of
+            // gap-fill / thin-wall paths in a sub-collection). Without recursion any
+            // paths inside would fall through the `else` at the bottom and be preserved
+            // verbatim - leaving visible crosshatch fragments at overhang corners.
+            ExtrusionEntityCollection clipped = clip_inner_perimeters_in_zone(*coll, clip_region, preserve_outer_count);
+            if (!clipped.empty())
+                out.append(std::move(clipped));
+        } else {
+            out.append(*ent);
+        }
+    }
+    return out;
+}
+
+void PerimeterGenerator::apply_extra_perimeters(ExPolygons &infill_area, const ExPolygon &island_region)
+{
+    const bool use_wave_overhangs = this->config->wave_overhangs;
+    const bool gate_extra_perims  = this->config->extra_perimeters_on_overhangs || use_wave_overhangs;
+    if (!m_spiral_vase && this->lower_slices != nullptr && this->config->detect_overhang_wall && gate_extra_perims &&
         this->config->wall_loops > 0 && this->layer_id > this->object_config->raft_layers) {
-        // Generate extra perimeters on overhang areas, and cut them to these parts only, to save print time and material
-        auto [extra_perimeters, filled_area] = generate_extra_perimeters_over_overhangs(infill_area, this->lower_slices_polygons(),
-                                                                                        this->config->wall_loops, this->overhang_flow,
-                                                                                        this->m_scaled_resolution, *this->object_config,
-                                                                                        *this->print_config,
-                                                                                        surface);
-        if (!extra_perimeters.empty()) {
+        // Semantic: wave_overhang_outer_perimeters = N means "keep N outermost normal
+        // perimeters inside the overhang zone, replace the rest with wave pattern". The wave
+        // itself produces only the pattern (additional_shell_count=0); the N preserved normal
+        // perimeters are the walls.
+        //
+        // Compute the wave's input region from the island geometry directly: island shrunk
+        // inward by effective_outer * perimeter_spacing, where effective_outer is capped at
+        // the number of walls that will actually be generated for this layer. Capping matters
+        // because:
+        //   - If the user sets wave_outer > wall_loops, only wall_loops walls exist, so the
+        //     wave should start where those walls end (wall_loops * spacing), not further in.
+        //   - Topmost layers with only_one_wall_top generate a single wall regardless of
+        //     wall_loops, so the cap pulls effective_outer down to 1 there.
+        // Without the cap the wave region is over-shrunk, leaving a strip of overhang that
+        // neither the walls nor the wave covers - the slicer fills it with bridge paths.
+        const int wave_outer = std::max(0, this->config->wave_overhang_outer_perimeters.value);
+        int effective_wall_loops = this->config->wall_loops;
+        const bool is_topmost_layer = (this->upper_slices == nullptr);
+        if (is_topmost_layer && this->config->only_one_wall_top && effective_wall_loops > 1)
+            effective_wall_loops = 1;
+        const int effective_outer = std::min(wave_outer, effective_wall_loops);
+        ExPolygons wave_infill = infill_area;
+        if (use_wave_overhangs) {
+            // Position the wave's outer boundary just past where the preserved N walls'
+            // extrusion footprints end. Walls occupy roughly:
+            //   wall 0   centerline: ext_perimeter_width / 2
+            //   wall N-1 centerline: ext_perimeter_width / 2 + (N-1) * perimeter_spacing
+            //   wall N-1 inner edge: centerline + perimeter_width / 2
+            // Use the inner-edge distance + small clearance so the wave's outermost line
+            // doesn't visually touch wall N-1. Plain N * spacing under-shoots the real
+            // position (ignores ext inset + inner-width) and makes the wave's outer line
+            // share space with wall N-1.
+            // Inset = N perimeter-spacings inward from the island boundary. This positions
+            // the wave's outermost line so its extrusion touches wall N-1's extrusion (needed
+            // physically for bonding). The 1-line visual overlap in the preview that comes
+            // with this is the physical bond; any attempt to add clearance has broken print.
+            const float inset = effective_outer > 0
+                ? float(this->perimeter_flow.scaled_spacing()) * float(effective_outer)
+                : 0.0f;
+            wave_infill = effective_outer > 0
+                ? offset_ex(ExPolygons{island_region}, -inset)
+                : ExPolygons{island_region};
+        }
+
+        auto [extra_perimeters, filled_area] = use_wave_overhangs
+            ? generate_wave_overhang_paths(wave_infill, this->lower_slices_polygons(),
+                                           this->config->wall_loops, /*additional_shell_count=*/0,
+                                           *this->config,
+                                           this->overhang_flow, this->m_scaled_resolution)
+            : generate_extra_perimeters_over_overhangs(infill_area, this->lower_slices_polygons(),
+                                                        this->config->wall_loops, this->overhang_flow,
+                                                        this->m_scaled_resolution, *this->object_config, *this->print_config, island_region);
+
+        if (use_wave_overhangs) {
+            // Wave-overhang lines hang in air, not squished against a layer
+            // below, so the mm³/mm is independent of layer height. Both
+            // algorithms read the same config key and override whatever
+            // flow the generator put on the path initially, so the user
+            // sees one knob with predictable semantics.
+            const double flow_mm3_per_mm = this->config->wave_overhang_flow_mm3_per_mm.value;
+            for (ExtrusionPaths &region : extra_perimeters)
+                for (ExtrusionPath &path : region)
+                    if (path.wave_overhang)
+                        path.mm3_per_mm = flow_mm3_per_mm;
+        }
+        if (!extra_perimeters.empty() && !this->loops->entities.empty()) {
             ExtrusionEntityCollection *this_islands_perimeters = static_cast<ExtrusionEntityCollection *>(this->loops->entities.back());
             ExtrusionEntityCollection  new_perimeters{};
             new_perimeters.no_sort = this_islands_perimeters->no_sort;
             for (const ExtrusionPaths &paths : extra_perimeters) {
                 new_perimeters.append(paths);
             }
-            new_perimeters.append(this_islands_perimeters->entities);
+            // One island can contain several spans. Limit clipping to the part the generator
+            // reached, including when a bridge was skipped or the iteration limit stopped a wave.
+            Polygons wave_zone;
+            if (use_wave_overhangs && !filled_area.empty()) {
+                // Clip normal perimeters whose inset_idx >= wave_outer across the entire
+                // geometric overhang zone of this island (island - lower_slices), not just
+                // where the wave's filled_area actually reached. Earlier attempts that
+                // clipped against filled_area left walls surviving at sharp convex
+                // corners of the overhang because the wave's propagation rounds off those
+                // tips while the walls wrap all the way to the geometric corner (visible
+                // overlap patches on Classic wall_generator profiles like Ender 3 /
+                // Kobra S1 - wider than any reasonable filled_area dilation).
+                //
+                // Slight outward dilation of the overhang zone catches the anchor band
+                // where the wave extrudes into the supported material for stability.
+                // Bridgeable overhangs the wave chose to skip stay untouched because the
+                // `!filled_area.empty()` gate bails out when no wave paths were produced.
+                // Use RAW lower_slices here (not `this->lower_slices_polygons()` = grown by
+                // nozzle/2). The grown version narrows overhang_zone on the supported side,
+                // leaving a ~nozzle/2 band where walls escape the clip but the wave anchors
+                // into - producing visible fragments at the transition. The raw overhang
+                // plus a perimeter-spacing anchor margin catches the full band.
+                const Polygons island_polys = to_polygons(ExPolygons{island_region});
+                const Polygons lower_raw    = to_polygons(*this->lower_slices);
+                const float reach = float(effective_outer * this->perimeter_flow.scaled_spacing() + this->overhang_flow.scaled_width());
+                wave_zone = intersection(diff(island_polys, lower_raw), expand(filled_area, reach, jtRound, 0.));
+                // 1.5 spacings: tight enough that inset walls in the supported
+                // region reach close to the wave boundary, wide enough that
+                // walls actually crossing into the overhang still get clipped.
+                // Previous 3-spacing margin clipped inner walls too aggressively,
+                // leaving them visibly short of the wave on the wave layer (#47).
+                const coord_t anchor_margin = coord_t(this->perimeter_flow.scaled_spacing() * 1.5);
+                const Polygons clip_region = expand(wave_zone, anchor_margin, jtRound, 0.);
+                ExtrusionEntityCollection clipped =
+                    clip_inner_perimeters_in_zone(*this_islands_perimeters, clip_region, wave_outer);
+                new_perimeters.append(std::move(clipped.entities));
+            } else {
+                new_perimeters.append(this_islands_perimeters->entities);
+            }
             this_islands_perimeters->swap(new_perimeters);
+
+            // Issue #47: carve fill_surfaces by the geometric overhang zone of
+            // this island (island - RAW lower_slices) instead of the wave's
+            // reported filled_area. Two issues this fixes:
+            //  - The wave receives lower_slices grown by nozzle/2, so its
+            //    overhangs polygon is inset from the actual unsupported edge,
+            //    leaving a ~0.2 mm strip past the supported boundary that
+            //    fell through as a bridge surface visually overlapping the
+            //    wave's outer ring.
+            //  - The closing offset applied to the wave's accumulated_region
+            //    pushed filled_area further into the supported area than the
+            //    wave actually painted, carving a sub-extrusion-width strip
+            //    out of regular fill. The rectilinear infill couldn't fit a
+            //    line into that strip on alternating scan-direction layers,
+            //    so a visible missing line appeared at the wave/fill boundary
+            //    every other layer.
+            // The geometric overhang zone is exactly the unsupported region
+            // and stops at the supported boundary, so it both fully covers
+            // what the wave paints over air AND doesn't bleed into the cube
+            // top below. Wave's anchoring extrusions in the supported edge
+            // band overlap with regular fill there by ~one line-width, but
+            // that's preferable to either failure mode above.
+            Polygons fill_carve = filled_area;
+            if (use_wave_overhangs) {
+                if (!wave_zone.empty()) {
+                    // Compensate for the fill generator's overshoot past the
+                    // fill_surface boundary. Two effects stack: the rectilinear
+                    // top fill extends end-of-line past the fill_surface edge
+                    // by ~half a line-width to ensure coverage, AND the line
+                    // itself has width. Without compensation, top fill on the
+                    // wave layer collides with the wave's first ring across
+                    // roughly a full extrusion width (visible in the slicer as
+                    // top-fill lines passing through wave lines).
+                    // Pushing the carve inward by 1.25 line-widths offsets
+                    // both effects so top-fill's line edge stops just shy of
+                    // the wave's outermost ring with a small visual clearance.
+                    const coord_t fill_overshoot_compensation = coord_t(this->overhang_flow.scaled_width() * 1.25);
+                    fill_carve = expand(wave_zone, fill_overshoot_compensation, jtRound, 0.);
+                }
+            }
 
             SurfaceCollection orig_surfaces = *this->fill_surfaces;
             this->fill_surfaces->clear();
             for (const auto &surface : orig_surfaces.surfaces) {
-                auto new_surfaces = diff_ex({surface.expolygon}, filled_area);
+                auto new_surfaces = diff_ex({surface.expolygon}, fill_carve);
                 this->fill_surfaces->append(new_surfaces, surface);
             }
+
+            // Orca: stash wave-overhang footprint for floor-layer surface promotion
+            // above. filled_area is the union of regions actually filled by the
+            // WaveOverhangs algorithm in this region; the consumer (PrintObject::
+            // detect_surfaces_type) only fires when wave_overhang_floor_layers > 0
+            // AND wave_overhangs is on, so it's safe to always stash here when we
+            // generated wave paths.
+            // Stash wave-overhang footprint whenever wave paths were generated,
+            // independent of wave_overhang_floor_layers. Consumer (apply_wave_
+            // overhang_floor_layer_authority) needs this to compute the shadow
+            // mask even at floor_layers=0 so it can SUPPRESS Orca's default
+            // bottom_shell_layers from auto-adding solid layers above the wave.
+            if (use_wave_overhangs) {
+                // Stash fill_carve (the geometric overhang zone, see #47 above)
+                // rather than filled_area. The shadow mask consumer wants to
+                // know "where on this layer is the wave responsible for fill",
+                // which is exactly the unsupported region. Using filled_area's
+                // closing-offset hull instead extended the shadow into the
+                // supported area on layers below the wave, demoting solid
+                // shells to sparse infill in a thin strip and exposing the
+                // alternating-layer fill-pattern gap (#47).
+                append(this->out_wave_overhang_floor_polygons, fill_carve);
+            }
+
+            // Orca: stash wave-overhang coverage for regions requesting support filtering when
+            // wave paths were generated (independent of floor_layers). Consumer:
+            // support pipeline when support_remaining_areas_after_wave_overhangs is
+            // enabled. See Layer::wave_overhang_covered_polygons.
+            if (use_wave_overhangs && this->config->support_remaining_areas_after_wave_overhangs)
+                append(this->out_wave_overhang_covered_polygons, filled_area);
         }
     }
 }
@@ -1686,6 +2149,7 @@ void PerimeterGenerator::process_classic()
     // The first layer is only_one_wall_first_layer's.
     const bool only_one_wall_bottom      = this->config->only_one_wall_bottom && has_bottom_shell_layers(*this->config) && this->lower_slices != nullptr;
     for (size_t order_idx = 0; order_idx < surface_order.size(); order_idx++) {
+        const size_t previous_loops = this->loops->entities.size();
         const Surface &surface = all_surfaces[surface_order[order_idx]];
         // detect how many perimeters must be generated for this island
         int loop_number = this->config->wall_loops + surface.extra_perimeters - 1;  // 0-indexed loops
@@ -2127,29 +2591,32 @@ void PerimeterGenerator::process_classic()
                 if (entities.entities.size() > 2) {                 // 3 walls minimum needed to do odd-even ordering
                     std::vector<int> _even_odd(loop_number + 1, 0); // calculate new order
                     int              _outer_walls = this->config->outermost_wall_control ? 1 : 0;
-                    int              _loops_count = loop_number - _outer_walls;
                     float            _flow_ratio  = config->even_loops_flow_ratio;
 
-                    reorder_oddeven_loops(_even_odd, this->config->loop_sequence, _loops_count, _outer_walls);
+                    reorder_oddeven_loops(_even_odd, this->config->loop_sequence, loop_number, _outer_walls,
+                                          config->stagger_perimeters && config->stagger_perimeters_amount.value > 0. &&
+                                          !config->zaa_enabled && !print_config->belt_printer && !print_config->spiral_mode);
 
-                    ExtrusionEntityCollection _new_extrusion; // sort perimeters by the order
-                    for (int _ip = 0; _ip <= loop_number; _ip++)
-                        for (ExtrusionEntity* _extrusion : entities.entities) {
-                            if (abs(_even_odd[_ip]) == _extrusion->inset_idx) {
-                                if (_even_odd[_ip] < 0) {
-                                    ExtrusionLoop* _loop = static_cast<ExtrusionLoop*>(_extrusion);
-                                    for (ExtrusionPath& _path : _loop->paths) {
-                                        _path.is_even     = true;
-                                        _path.mm3_per_mm *= _flow_ratio;
-                                        _path.width *= _flow_ratio;
-                                    }
-                                }
-                                _new_extrusion.append(*_extrusion);
+                    // Keep ownership in the collection, including thin walls without a ranked inset.
+                    std::vector<size_t> rank(_even_odd.size());
+                    for (size_t i = 0; i < _even_odd.size(); ++i)
+                        rank[std::abs(_even_odd[i])] = i;
+                    auto order = [&](const ExtrusionEntity *entity) {
+                        const size_t inset = size_t(entity->inset_idx);
+                        return inset < rank.size() ? rank[inset] : rank.size();
+                    };
+                    std::stable_sort(entities.entities.begin(), entities.entities.end(),
+                                     [&](const auto *left, const auto *right) { return order(left) < order(right); });
+                    for (ExtrusionEntity *entity : entities.entities) {
+                        const size_t pos = order(entity);
+                        if (pos >= _even_odd.size() || _even_odd[pos] >= 0)
+                            continue;
+                        if (auto *loop = dynamic_cast<ExtrusionLoop *>(entity))
+                            for (ExtrusionPath &path : loop->paths) {
+                                path.is_even = true;
+                                path.mm3_per_mm *= _flow_ratio;
+                                path.width *= _flow_ratio;
                             }
-                        }
-                    entities.entities.clear();
-                    for (auto _extrusion : _new_extrusion) {
-                        entities.append(*_extrusion);
                     }
                 }
             }
@@ -2275,7 +2742,8 @@ void PerimeterGenerator::process_classic()
             infill_exp = union_ex(infill_exp, one_wall_reclaimed);
         this->fill_surfaces->append(infill_exp, stInternal);
 
-        apply_extra_perimeters(infill_exp, surface.expolygon);
+        if (this->loops->entities.size() > previous_loops)
+            apply_extra_perimeters(infill_exp, surface.expolygon);
 
         // BBS: get the no-overlap infill expolygons
         {
@@ -2870,13 +3338,6 @@ void PerimeterGenerator::process_arachne()
         m_lower_slices_polygons = offset(*this->lower_slices, float(scale_(+nozzle_diameter / 2)));
     }
 
-    // Orca: prepare grown upper layer slices so stagger_perimeters can avoid staggering inner
-    // walls that are about to be covered by a top surface (mirrors the lower_slices prep above).
-    if (this->upper_slices != nullptr && this->config->stagger_perimeters) {
-        double nozzle_diameter = this->print_config->nozzle_diameter.get_at(this->config->outer_wall_filament_id - 1);
-        m_upper_slices_polygons = offset(*this->upper_slices, float(scale_(+nozzle_diameter / 2)));
-    }
-
     Surfaces all_surfaces = this->slices->surfaces;
 
     process_no_bridge(all_surfaces, perimeter_spacing, ext_perimeter_width);
@@ -3357,9 +3818,10 @@ void PerimeterGenerator::process_arachne()
                 if (ordered_extrusions.size() > 2) { // 3 walls minimum needed to do odd-even ordering
                     std::vector<int> _even_odd(loop_number + 1, 0); // calculate new order
                     int              _outer_walls = this->config->outermost_wall_control ? 1 : 0 ;
-                    int              _loops_count = loop_number - _outer_walls;
 
-                    reorder_oddeven_loops(_even_odd, this->config->loop_sequence, _loops_count, _outer_walls);
+                    reorder_oddeven_loops(_even_odd, this->config->loop_sequence, loop_number, _outer_walls,
+                                          config->stagger_perimeters && config->stagger_perimeters_amount.value > 0. &&
+                                          !config->zaa_enabled && !print_config->belt_printer && !print_config->spiral_mode);
 
                     std::vector<PerimeterGeneratorArachneExtrusion> _new_extrusion; // sort perimeters by the order
                     _new_extrusion.reserve(ordered_extrusions.size());
@@ -3456,7 +3918,8 @@ void PerimeterGenerator::process_arachne()
             // Moved, not copied: append(const ExtrusionEntity &) clones the whole wall tree of the island.
             this->loops->append(std::move(result.loops));
         this->fill_surfaces->append(result.infill, stInternal);
-        apply_extra_perimeters(result.infill, all_surfaces[surface_idx].expolygon);
+        if (result.has_loops)
+            apply_extra_perimeters(result.infill, all_surfaces[surface_idx].expolygon);
         append(*this->fill_no_overlap, std::move(result.no_overlap));
     }
 }

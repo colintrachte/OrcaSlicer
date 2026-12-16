@@ -202,6 +202,9 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 {
     const PrintRegionConfig& config       = a.config();
     const PrintRegionConfig& other_config = b.config();
+    // Wave paths carry region-specific motion, cooling and floor settings through the fill pass.
+    if (config.wave_overhangs || other_config.wave_overhangs)
+        return config == other_config;
     // The overhang speed-up switch and the 0-10% overhang speed change how a wall prints only with overhang speed
     // on, so regions that both have it off share their walls whatever these are. That is checked at each nozzle that
     // prints walls: the outer wall's and, where there may be inner walls, the inner wall's. Besides more than one wall
@@ -229,8 +232,12 @@ bool Layer::is_perimeter_compatible(const Print& print, const PrintRegion& a, co
 		&& config.wall_loops                  == other_config.wall_loops
 		&& config.wall_sequence               == other_config.wall_sequence
         && config.loop_sequence               == other_config.loop_sequence
+        && config.outermost_wall_control      == other_config.outermost_wall_control
 		&& config.even_loops_flow_ratio       == other_config.even_loops_flow_ratio
         && config.even_loops_speed            == other_config.even_loops_speed
+        && config.stagger_perimeters          == other_config.stagger_perimeters
+        && (!config.stagger_perimeters || config.stagger_perimeters_amount == other_config.stagger_perimeters_amount)
+        && (!config.stagger_perimeters || config.stagger_perimeters_extrusion_multiplier == other_config.stagger_perimeters_extrusion_multiplier)
 		&& config.is_infill_first             == other_config.is_infill_first
 		&& config.inner_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.inner_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
 		&& config.outer_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id)) == other_config.outer_wall_speed.get_at(print.get_extruder_id(config.outer_wall_filament_id))
@@ -461,6 +468,10 @@ static void remove_extrusions_over(ExtrusionEntityCollection &collection, const 
 // The resulting fill surface is split back among the originating regions.
 void Layer::make_perimeters()
 {
+    // An incremental slice may reuse the layer after the feature was disabled.
+    wave_overhang_floor_polygons.clear();
+    wave_overhang_covered_polygons.clear();
+    wave_overhang_shadow_polygons.clear();
     BOOST_LOG_TRIVIAL(trace) << "Generating perimeters for layer " << this->id();
 
     const auto clear_generated_extrusions = [](LayerRegion *layer_region) {

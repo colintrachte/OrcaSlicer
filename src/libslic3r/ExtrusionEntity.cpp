@@ -297,11 +297,9 @@ void ExtrusionLoop::split_at(const Point &point, bool prefer_non_overhang, const
     
     // now split path_idx in two parts
     const ExtrusionPath &path = this->paths[path_idx];
-    ExtrusionPath p1(path.role(), path.mm3_per_mm, path.width, path.height);
-    ExtrusionPath p2(path.role(), path.mm3_per_mm, path.width, path.height);
-    p1.is_even = p2.is_even = path.is_even;
-    p1.z_contoured = p2.z_contoured = path.z_contoured;
-    p1.is_staggered = p2.is_staggered = path.is_staggered;
+    // Preserve the path settings on both sides of the seam, including wave and stagger flags.
+    ExtrusionPath p1(Polyline3{}, path);
+    ExtrusionPath p2(Polyline3{}, path);
     path.polyline.split_at(p, &p1.polyline, &p2.polyline);
 
     if (this->paths.size() == 1) {
