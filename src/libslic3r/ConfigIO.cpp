@@ -9,7 +9,9 @@
 #include <functional>
 #include <list>
 #include <map>
+#include <sstream>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include <boost/algorithm/string/predicate.hpp>
@@ -400,6 +402,18 @@ int ConfigBase::load_from_json(const std::string &file, ConfigSubstitutionContex
         reason = std::string("std::exception: ") + err.what();
     }
     return -1;
+}
+
+//BBS: add json support
+void ConfigBase::save_to_json(const std::string &file, const std::string &name, const std::string &from, const std::string &version) const
+{
+    // Serialize first: if that throws (invalid UTF-8), the existing file stays untouched.
+    std::ostringstream ss;
+    this->save_to_json(ss, name, from, version);
+    if (const std::error_code ec = write_file_atomically(file, ss.str()))
+        BOOST_LOG_TRIVIAL(error) << __FUNCTION__ << boost::format(": failed to save config to %1%: %2%") % file % ec.message();
+    else
+        BOOST_LOG_TRIVIAL(info) << __FUNCTION__ << ":" <<__LINE__ << boost::format(", saved config to %1%\n")%file;
 }
 
 void ConfigBase::save(const std::string &file) const

@@ -478,19 +478,19 @@ bool GLGizmoSlaSupports::gizmo_event(SLAGizmoEventType action, const Vec2d& mous
     if (action == SLAGizmoEventType::MouseWheelUp && control_down) {
         double pos = m_c->object_clipper()->get_position();
         pos = std::min(1., pos + 0.01);
-        m_c->object_clipper()->set_position_by_ratio(pos, true);
+        m_c->object_clipper()->set_position_by_ratio(pos, m_parent.get_section_view_normal());
         return true;
     }
 
     if (action == SLAGizmoEventType::MouseWheelDown && control_down) {
         double pos = m_c->object_clipper()->get_position();
         pos = std::max(0., pos - 0.01);
-        m_c->object_clipper()->set_position_by_ratio(pos, true);
+        m_c->object_clipper()->set_position_by_ratio(pos, m_parent.get_section_view_normal());
         return true;
     }
 
     if (action == SLAGizmoEventType::ResetClippingPlane) {
-        m_c->object_clipper()->set_position_by_ratio(-1., false);
+        m_c->object_clipper()->set_position_by_ratio(m_c->object_clipper()->get_position(), m_parent.get_section_view_normal());
         return true;
     }
 
@@ -792,7 +792,7 @@ RENDER_AGAIN:
     else {
         if (m_imgui->button(m_desc.at("reset_direction"))) {
             wxGetApp().CallAfter([this](){
-                    m_c->object_clipper()->set_position_by_ratio(-1., false);
+                    m_c->object_clipper()->set_position_by_ratio(m_c->object_clipper()->get_position(), m_parent.get_section_view_normal());
                 });
         }
     }
@@ -801,7 +801,7 @@ RENDER_AGAIN:
     ImGui::PushItemWidth(window_width - clipping_slider_left);
     float clp_dist = m_c->object_clipper()->get_position();
     if (m_imgui->slider_float("##clp_dist", &clp_dist, 0.f, 1.f, "%.2f"))
-        m_c->object_clipper()->set_position_by_ratio(clp_dist, true);
+        m_c->object_clipper()->set_position_by_ratio(clp_dist, m_parent.get_section_view_normal());
 
 
     if (m_imgui->button("?")) {

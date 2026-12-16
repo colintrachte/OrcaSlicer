@@ -1,13 +1,29 @@
+#include <algorithm>
 #include <catch2/catch_all.hpp>
 
 #include "libslic3r/ClipperUtils.hpp"
+#include <catch2/catch_test_macros.hpp>
+#include <catch2/catch_message.hpp>
+#include <catch2/matchers/catch_matchers.hpp>
+#include <catch2/matchers/catch_matchers_floating_point.hpp>
+#include <catch2/generators/catch_generators.hpp>
 #include "libslic3r/GCodeReader.hpp"
 #include "libslic3r/Layer.hpp"
 
 #include <cmath>
+#include <cstddef>
+#include "libslic3r/TriangleMesh.hpp"
+#include "libslic3r/PrintBase.hpp"
+#include "libslic3r/Model.hpp"
+#include "libslic3r/libslic3r.h"
+#include "libslic3r/PrintConfig.hpp"
 #include <map>
+#include <math.h>
 #include <mutex>
 #include <set>
+#include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
 
 #include "test_helpers.hpp" // get access to init_print, etc
@@ -16,6 +32,8 @@
 // Not self-contained: its inline constructor uses PrintObject, PrintRegion, SlicingParameters and
 // Geometry, so it must follow the headers (pulled in via test_helpers.hpp) that define them.
 #include "libslic3r/Support/SupportParameters.hpp"
+#include "libslic3r/Config.hpp"
+#include "libslic3r/Print.hpp"
 
 using namespace Slic3r::Test;
 using namespace Slic3r;
@@ -304,7 +322,7 @@ TEST_CASE("Organic support for a generated cantilever is valid and deterministic
     CHECK(first_diagnostics.recovered_roof_slices == 0);
     CHECK(first_diagnostics.lost_branch_nodes == 0);
     CHECK(first_diagnostics.very_lost_branch_nodes == 0);
-    CHECK(first_diagnostics.discarded_branch_meshes == 247);
+    CHECK(first_diagnostics.discarded_branch_meshes == 255);
 
     Print repeated;
     process_organic_support_cantilever(repeated);

@@ -1,9 +1,20 @@
 #include "libslic3r/PresetCacheFormat.hpp"
 
 #include <algorithm>
+#include <cstdint>
+#include <cereal/archives/binary.hpp>
+#include <cstddef>
+#include <cereal/details/helpers.hpp>
+#include <cereal/cereal.hpp>
+#include <ios>
+#include <exception>
+#include <boost/filesystem/operations.hpp>
 #include <memory>
 #include <sstream>
 #include <stdexcept>
+#include <string>
+#include <string_view>
+#include <system_error>
 #include <utility>
 
 #include <boost/crc.hpp>
@@ -14,7 +25,12 @@
 #include <boost/nowide/fstream.hpp>
 #include <cereal/types/map.hpp>
 #include <cereal/types/set.hpp>
+#include <vector>
 
+#include "Config.hpp"
+#include "PrintConfig.hpp"
+#include "Semver.hpp"
+#include "Preset.hpp"
 #include "libslic3r/Utils.hpp"
 
 namespace Slic3r {
@@ -254,7 +270,7 @@ constexpr uint32_t CACHE_MAGIC   = 0x4F52435A; // "ORCZ"
 // save_entries below), or a change to the cache's own layout or the
 // meaning of its stamps. Option-schema drift is NOT such a change — the
 // dictionary handles it, which is why this no longer moves every release.
-constexpr uint32_t CACHE_VERSION = 2;
+constexpr uint32_t CACHE_VERSION = 3;
 
 // A stamp-string read that refuses an absurd length before allocating anything.
 // The stamps are read from files named from the outside (peek_version is
@@ -432,7 +448,9 @@ bool VendorCacheFile::save(const std::string& path, const std::string& vendor_na
         // Collected before anything is written: the dictionary sits ahead of the
         // entries so a reader resolves it once and then indexes.
         CacheDictionary dict;
-        for (const std::vector<CachedPreset>* entries : { &data.process_entries, &data.filament_entries, &data.machine_entries })
+        for (const std::vector<CachedPreset>* entries : { &data.process_entries, &data.sla_process_entries,
+                                                          &data.filament_entries, &data.sla_material_entries,
+                                                          &data.machine_entries })
             for (const CachedPreset& e : *entries)
                 dict.collect(e.config_src);
 
@@ -444,7 +462,9 @@ bool VendorCacheFile::save(const std::string& path, const std::string& vendor_na
             dict.save(ar);
             ar(data.vendors);
             save_entries(ar, data.process_entries, dict);
+            save_entries(ar, data.sla_process_entries, dict);
             save_entries(ar, data.filament_entries, dict);
+            save_entries(ar, data.sla_material_entries, dict);
             save_entries(ar, data.machine_entries, dict);
             ar(data.parse_errors);
         }
@@ -455,9 +475,11 @@ bool VendorCacheFile::save(const std::string& path, const std::string& vendor_na
     }
 }
 
-// static
-bool VendorCacheFile::load(const std::string& path, const std::string& expected_vendor_name,
-                           const Semver& expected_vendor_version, VendorCacheData& data)
+// Reads a cache through its vendor profiles under the checks load() documents, then
+// calls read_rest on the archive.
+template<class ReadRest>
+static bool read_cache_up_to_presets(const std::string& path, const std::string& expected_vendor_name,
+                                     const Semver& expected_vendor_version, VendorMap& vendors, ReadRest&& read_rest)
 {
     std::string blob;
     if (! read_cache_blob(path, blob))
@@ -472,18 +494,42 @@ bool VendorCacheFile::load(const std::string& path, const std::string& expected_
             return false;
         CacheDictionary dict;
         dict.load(ar);
-        ar(data.vendors);
-        load_entries(ar, data.process_entries, dict);
-        load_entries(ar, data.filament_entries, dict);
-        load_entries(ar, data.machine_entries, dict);
-        ar(data.parse_errors);
-        if (data.vendors.find(expected_vendor_name) == data.vendors.end())
+        ar(vendors);
+        read_rest(ar, dict);
+        if (vendors.find(expected_vendor_name) == vendors.end())
             throw std::runtime_error("vendor cache does not carry its own vendor profile");
         return true;
     } catch (const std::exception& e) {
         BOOST_LOG_TRIVIAL(warning) << "VendorCacheFile: rejecting vendor cache " << path << ": " << e.what();
         return false;
     }
+}
+
+// static
+bool VendorCacheFile::load(const std::string& path, const std::string& expected_vendor_name,
+                           const Semver& expected_vendor_version, VendorCacheData& data)
+{
+    return read_cache_up_to_presets(path, expected_vendor_name, expected_vendor_version, data.vendors,
+        [&data](cereal::BinaryInputArchive& ar, const CacheDictionary& dict) {
+            load_entries(ar, data.process_entries, dict);
+            load_entries(ar, data.sla_process_entries, dict);
+            load_entries(ar, data.filament_entries, dict);
+            load_entries(ar, data.sla_material_entries, dict);
+            load_entries(ar, data.machine_entries, dict);
+            ar(data.parse_errors);
+        });
+}
+
+// static
+bool VendorCacheFile::load_vendor_profile(const std::string& path, const std::string& expected_vendor_name,
+                                          const Semver& expected_vendor_version, VendorProfile& vendor)
+{
+    VendorMap vendors;
+    if (! read_cache_up_to_presets(path, expected_vendor_name, expected_vendor_version, vendors,
+                                   [](cereal::BinaryInputArchive&, const CacheDictionary&) {}))
+        return false;
+    vendor = std::move(vendors.find(expected_vendor_name)->second);
+    return true;
 }
 
 // static
@@ -545,7 +591,8 @@ bool VendorCacheFile::carries_preset(const std::string& path, const std::string&
         CachedPreset entry;
         // Written in this order by save. The list that could carry the preset
         // is the last one worth reading.
-        for (Preset::Type kind : { Preset::TYPE_PRINT, Preset::TYPE_FILAMENT, Preset::TYPE_PRINTER }) {
+        for (Preset::Type kind : { Preset::TYPE_PRINT, Preset::TYPE_SLA_PRINT, Preset::TYPE_FILAMENT,
+                                   Preset::TYPE_SLA_MATERIAL, Preset::TYPE_PRINTER }) {
             uint32_t cnt = 0;
             ar(cnt);
             for (uint32_t i = 0; i < cnt; ++ i) {

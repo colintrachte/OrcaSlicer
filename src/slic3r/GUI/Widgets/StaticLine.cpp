@@ -3,6 +3,7 @@
 #include "StateColor.hpp"
 #include "../I18N.hpp"
 
+#include <wx/anybutton.h>
 #include <wx/checklst.h>
 #include <wx/dc.h>
 #include <wx/dcclient.h>
@@ -11,6 +12,9 @@
 #include <wx/gdicmn.h>
 #include <wx/event.h>
 #include <wx/utils.h>
+#include "slic3r/GUI/wxExtensions.hpp"
+
+class wxWindow;
 
 #include <utility>
 
