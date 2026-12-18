@@ -849,7 +849,10 @@ wxBitmap *PresetComboBox::get_bmp(Preset const &preset)
 {
     static wxBitmap sbmp;
     if (m_type == Preset::TYPE_FILAMENT) {
-        Preset const & preset2 = &m_collection->get_selected_preset() == &preset ? m_collection->get_edited_preset() : preset;
+        const size_t selected_idx = m_collection->get_selected_idx();
+        const bool   has_selection = selected_idx != size_t(-1);
+        Preset const &preset2 = has_selection && &m_collection->get_selected_preset() == &preset ?
+                                    m_collection->get_edited_preset() : preset;
         wxString color = preset2.config.opt_string("default_filament_colour", 0);
         wxColour clr(color);
         if (clr.IsOk()) {
