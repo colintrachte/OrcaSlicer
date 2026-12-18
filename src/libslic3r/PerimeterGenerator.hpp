@@ -193,9 +193,11 @@ private:
 // brim runs straight on into the outer wall. Auto, ear and painted brims may leave the outer walls bare.
 bool brim_puts_outer_walls_first(BrimType brim_type, double brim_width);
 
+enum class PerimeterStaggerResult { Disabled, NoEligibleWalls, Applied };
+
 // Resolve stagger candidates against the actual walls on adjacent layers, then adjust
 // entry and cap flow to the distance from the previous deposited wall surface.
-void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void()> &throw_if_canceled);
+PerimeterStaggerResult resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void()> &throw_if_canceled);
 
 }
 

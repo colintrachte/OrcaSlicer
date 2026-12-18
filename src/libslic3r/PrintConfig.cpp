@@ -5700,7 +5700,7 @@ void PrintConfigDef::init_fff_params()
     def->sidetext = "%";
     def->min      = 0;
     def->max      = 90;
-    def->mode     = comSimple;
+    def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionPercent(50));
 
     def = this->add("stagger_perimeters_extrusion_multiplier", coFloat);
@@ -5709,7 +5709,7 @@ void PrintConfigDef::init_fff_params()
     def->tooltip  = L("Flow tuning multiplier for raised inner walls, applied after automatic entry and cap height compensation.");
     def->min      = 1;
     def->max      = 2;
-    def->mode     = comSimple;
+    def->mode     = comAdvanced;
     def->set_default_value(new ConfigOptionFloat(1.05));
 
     def = this->add("layer_change_gcode", coString);

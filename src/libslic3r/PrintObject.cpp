@@ -641,7 +641,11 @@ void PrintObject::make_perimeters()
     m_print->throw_if_canceled();
     BOOST_LOG_TRIVIAL(debug) << "Generating perimeters in parallel - end";
 
-    resolve_perimeter_stagger(m_layers, [this]() { m_print->throw_if_canceled(); });
+    if (resolve_perimeter_stagger(m_layers, [this]() { m_print->throw_if_canceled(); }) == PerimeterStaggerResult::NoEligibleWalls) {
+        // TRN %1% is the object name. Brick layers is the staggered-perimeter setting.
+        this->active_step_add_warning(PrintStateBase::WarningLevel::NON_CRITICAL,
+            Slic3r::format(L("Brick layers is enabled for %1%, but no inner walls qualify for staggering."), this->model_object()->name));
+    }
 
     this->set_done(posPerimeters);
 }

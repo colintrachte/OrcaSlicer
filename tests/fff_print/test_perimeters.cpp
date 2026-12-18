@@ -8,6 +8,7 @@
 #include "libslic3r/ExtrusionEntity.hpp"
 #include "libslic3r/ExtrusionEntityCollection.hpp"
 #include "libslic3r/Layer.hpp"
+#include "libslic3r/PerimeterGenerator.hpp"
 #include "libslic3r/Print.hpp"
 #include "libslic3r/Flow.hpp"
 #include "libslic3r/GCodeReader.hpp"
@@ -2501,6 +2502,75 @@ TEST_CASE("Changing wall sections keep connected extrusions continuous", "[Perim
                     ++checked_loops;
                 }
     CHECK(checked_loops > 0);
+}
+
+
+TEST_CASE("A change in ring depth ends the Classic stagger and caps the preceding wall", "[Perimeters][StaggerPerimeters]")
+{
+    const int changed_depth = GENERATE(2, 3);
+    DynamicPrintConfig config = base_config("classic");
+    config.set_deserialize_strict({ { "wall_loops", 2 } });
+
+    PrintRegion stagger_region;
+    Print print;
+    init_and_process_print({ make_cube(20., 20., 4.) }, print, config);
+    PrintRegionConfig stagger_config = print.default_region_config();
+    stagger_config.stagger_perimeters.value = true;
+    stagger_region.set_config(stagger_config);
+
+    const LayerPtrs &layers = print.get_object(0)->layers();
+    constexpr size_t depth_change_layer = 6;
+    const auto set_up_loop = [&](size_t layer_index) -> const ExtrusionLoop * {
+        Layer *layer = layers[layer_index];
+        const ExtrusionEntityCollection flat = layer->get_region(0)->perimeters.flatten();
+        for (const ExtrusionEntity *entity : flat.entities)
+            if (const auto *loop = dynamic_cast<const ExtrusionLoop *>(entity); loop && loop->inset_idx == 1) {
+                // Preserve the XY path across the change. Only its ring depth differs.
+                ExtrusionLoop wall = *loop;
+                if (layer_index == depth_change_layer)
+                    wall.inset_idx = changed_depth;
+                LayerRegion *region = layer->add_region(&stagger_region);
+                region->perimeters.append(std::move(wall));
+                return static_cast<const ExtrusionLoop *>(region->perimeters.entities.front());
+            }
+        return nullptr;
+    };
+
+    std::vector<const ExtrusionLoop *> walls(layers.size(), nullptr);
+    REQUIRE(layers.size() > 10);
+    for (size_t i = 2; i <= 9; ++i) {
+        walls[i] = set_up_loop(i);
+        REQUIRE(walls[i] != nullptr);
+        REQUIRE_FALSE(walls[i]->paths.empty());
+    }
+    const double cap_height = walls[5]->paths.front().height -
+                              0.5 * std::min(layers[4]->height, layers[5]->height);
+
+    REQUIRE(resolve_perimeter_stagger(layers, [] {}) == PerimeterStaggerResult::Applied);
+    CHECK(walls[4]->paths.front().is_staggered);
+    for (size_t i : { size_t(5), depth_change_layer, size_t(7) })
+        for (const ExtrusionPath &path : walls[i]->paths)
+            CHECK_FALSE(path.is_staggered);
+    CHECK_THAT(walls[5]->paths.front().height, Catch::Matchers::WithinAbs(cap_height, 1e-6));
+    CHECK(walls[8]->paths.front().is_staggered);
+}
+
+TEST_CASE("Classic reports when a requested stagger has no eligible walls", "[Perimeters][StaggerPerimeters]")
+{
+    const double amount = GENERATE(0., 50.);
+    DynamicPrintConfig config = base_config("classic");
+    config.set_deserialize_strict({
+        { "wall_loops", 1 }, { "stagger_perimeters", true }, { "stagger_perimeters_amount", amount },
+    });
+
+    Print print;
+    init_and_process_print({ make_cube(20., 20., 4.) }, print, config);
+    const auto state = print.objects().front()->step_state_with_warnings(posPerimeters);
+    REQUIRE(state.warnings.size() == (amount > 0. ? 1 : 0));
+    if (amount > 0.) {
+        CHECK(state.warnings.front().current);
+        CHECK(state.warnings.front().level == PrintStateBase::WarningLevel::NON_CRITICAL);
+    }
 }
 
 TEST_CASE("Variable layer heights preserve brick layers and positive cap heights", "[Perimeters][StaggerPerimeters]")

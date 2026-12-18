@@ -414,16 +414,19 @@ struct PerimeterGeneratorArachneExtrusion
 // successive layers so neighbouring rings interlock and each ring keeps its normal pitch.
 // Both Classic (loop.depth) and Arachne supply inset_idx. First layers and outer walls
 // stay flat. Whole connected extrusions move together, keeping their 3D endpoints joined.
-void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void()> &throw_if_canceled)
+PerimeterStaggerResult resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void()> &throw_if_canceled)
 {
-    if (layers.size() < 4 || std::none_of(layers.begin(), layers.end(), [](const Layer *layer) {
-            return std::any_of(layer->regions().begin(), layer->regions().end(),
-                [](const LayerRegion *region) { return region->region().config().stagger_perimeters.value; });
+    const auto stagger_requested = [](const LayerRegion *region) {
+        const PrintRegionConfig &config = region->region().config();
+        return config.stagger_perimeters && config.stagger_perimeters_amount.value > 0.;
+    };
+    if (std::none_of(layers.begin(), layers.end(), [&](const Layer *layer) {
+            return std::any_of(layer->regions().begin(), layer->regions().end(), stagger_requested);
         }))
-        return;
+        return PerimeterStaggerResult::Disabled;
     const PrintConfig &print_config = layers.front()->object()->print()->config();
-    if (print_config.belt_printer || print_config.spiral_mode)
-        return;
+    if (layers.size() < 4 || print_config.belt_printer || print_config.spiral_mode)
+        return PerimeterStaggerResult::NoEligibleWalls;
 
     struct Wall {
         std::vector<ExtrusionPath *> paths;
@@ -432,18 +435,19 @@ void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void
         Polygons footprint;
         BoundingBox bounds;
         BoundingBox footprint_bounds;
-        int inset_idx = -1;
         Wall *lower = nullptr;
         Wall *upper = nullptr;
         double shift = 0.;
     };
-    // Region identity prevents matching across material or process-setting boundaries.
-    using Walls = std::multimap<int, Wall>;
+    // Region identity prevents matching across process boundaries. A change in wall
+    // depth ends the stagger even when differently numbered rings overlap in XY.
+    using WallKey = std::pair<int, int>;
+    using Walls = std::multimap<WallKey, Wall>;
     std::vector<Walls> walls(layers.size());
     for (size_t i = 0; i < layers.size(); ++i) {
         throw_if_canceled();
         for (const LayerRegion *region : layers[i]->regions()) {
-            if (!region->region().config().stagger_perimeters || region->region().config().zaa_enabled)
+            if (!stagger_requested(region) || region->region().config().zaa_enabled)
                 continue;
             std::function<void(ExtrusionEntity &)> collect = [&](ExtrusionEntity &entity) {
                 if (auto *collection = dynamic_cast<ExtrusionEntityCollection *>(&entity)) {
@@ -451,9 +455,12 @@ void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void
                         collect(*child);
                     return;
                 }
+                // Classic and Arachne both number the external ring 0 and inner rings by depth.
+                const int inset_idx = entity.inset_idx;
+                if (inset_idx <= 0 || inset_idx % 2 == 0)
+                    return;
                 Wall wall;
                 wall.region = region;
-                wall.inset_idx = entity.inset_idx;
                 if (auto *loop = dynamic_cast<ExtrusionLoop *>(&entity)) {
                     for (ExtrusionPath &path : loop->paths)
                         wall.paths.push_back(&path);
@@ -477,14 +484,14 @@ void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void
                 wall.footprint = union_(wall.footprint);
                 wall.bounds = get_extents(wall.centerlines);
                 wall.footprint_bounds = get_extents(wall.footprint);
-                walls[i].emplace(region->region().print_object_region_id(), std::move(wall));
+                walls[i].emplace(WallKey{region->region().print_object_region_id(), inset_idx}, std::move(wall));
             };
             for (ExtrusionEntity *entity : region->perimeters.entities)
                 collect(*entity);
         }
     }
 
-    auto matching_wall = [](Walls &neighbours, int key, const Wall &wall) -> Wall * {
+    auto matching_wall = [](Walls &neighbours, const WallKey &key, const Wall &wall) -> Wall * {
         Wall *match = nullptr;
         const auto range = neighbours.equal_range(key);
         for (auto it = range.first; it != range.second; ++it) {
@@ -511,14 +518,11 @@ void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void
             wall.upper = i + 1 < layers.size() ? matching_wall(walls[i + 1], key, wall) : nullptr;
         }
     }
+    bool stagger_applied = false;
     for (size_t i = 2; i + 1 < layers.size(); ++i) {
         throw_if_canceled();
         const Polygons upper_slices = to_polygons(layers[i + 1]->lslices);
         for (auto &[key, wall] : walls[i]) {
-            // Select by wall depth, never by layer parity or print order. Classic and
-            // Arachne both number the external ring 0, then successive inner rings.
-            if (wall.inset_idx <= 0 || wall.inset_idx % 2 == 0)
-                continue;
             if (!wall.lower || !wall.upper || wall.lower->upper != &wall || wall.upper->lower != &wall)
                 continue;
             // Limit the offset by the next layer too, leaving a positive-height cap
@@ -527,10 +531,15 @@ void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void
             const double shift = unscale_(coord_t(std::llround(scale_(fraction * std::min(layers[i]->height, layers[i + 1]->height)))));
             if (shift > 0. && std::all_of(wall.paths.begin(), wall.paths.end(), [shift](const ExtrusionPath *path) {
                     return path->width >= path->height + shift;
-                }) && diff(wall.footprint, upper_slices).empty())
+                }) && diff(wall.footprint, upper_slices).empty()) {
                 wall.shift = shift;
+                stagger_applied = true;
+            }
         }
     }
+
+    if (!stagger_applied)
+        return PerimeterStaggerResult::NoEligibleWalls;
 
     for (size_t i = 0; i < layers.size(); ++i) {
         throw_if_canceled();
@@ -553,6 +562,7 @@ void resolve_perimeter_stagger(const LayerPtrs &layers, const std::function<void
             }
         }
     }
+    return PerimeterStaggerResult::Applied;
 }
 
 static ExtrusionEntityCollection traverse_extrusions(const PerimeterGenerator& perimeter_generator, std::vector<PerimeterGeneratorArachneExtrusion>& pg_extrusions,
