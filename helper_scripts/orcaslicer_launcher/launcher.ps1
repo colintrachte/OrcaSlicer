@@ -19,7 +19,7 @@ diagnostic development builds with hardware-aware compiler recommendations.
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Gui', 'List', 'Recommend', 'Prerequisites', 'CreateShortcut', 'Launch', 'Pin', 'Unpin', 'Build')]
+    [ValidateSet('Gui', 'List', 'Recommend', 'Prerequisites', 'Diagnose', 'CreateShortcut', 'Launch', 'Pin', 'Unpin', 'Build')]
     [string] $Command = 'Gui',
 
     [switch] $ListOnly,
@@ -54,6 +54,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 $script:RepoRoot = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\..'))
+. (Join-Path $PSScriptRoot 'diagnostics.ps1')
 
 function Get-OrcaBuildRecommendation {
     $logicalProcessors = [Math]::Max(1, [Environment]::ProcessorCount)
@@ -548,6 +549,10 @@ switch ($Command) {
         Write-ConsoleResult @(Get-OrcaPrerequisites)
         exit 0
     }
+    'Diagnose' {
+        Write-ConsoleResult @(Get-OrcaDiagnostics -RepoRoot $script:RepoRoot)
+        exit 0
+    }
     'CreateShortcut' {
         $shortcutPath = Join-Path ([Environment]::GetFolderPath('Desktop')) 'OrcaSlicer Source Launcher.lnk'
         if (-not $DryRun) { $shortcutPath = Install-OrcaLauncherShortcut }
@@ -570,7 +575,11 @@ switch ($Command) {
         }
         if (-not $target) { throw 'No launchable OrcaSlicer build was found.' }
         if (-not $DryRun) {
-            Start-Process -FilePath $target.Path -WorkingDirectory (Split-Path -Parent $target.Path)
+            $launched = Start-Process -FilePath $target.Path -WorkingDirectory (Split-Path -Parent $target.Path) -PassThru
+            if ($launched.WaitForExit(2500) -and $launched.ExitCode -ne 0) {
+                $findings = @(Get-OrcaDiagnostics -RepoRoot $script:RepoRoot)
+                throw "OrcaSlicer exited during startup with code $($launched.ExitCode).`r`n`r`n$(Format-OrcaDiagnosticReport $findings)"
+            }
             $settings.SetupComplete = $true
             $settings.LastTargetPath = $target.Path
             Save-LauncherSettings $settings
@@ -901,7 +910,7 @@ function Show-EmbeddedView {
 
 function Show-PrerequisiteDialog {
     $dialog = [System.Windows.Forms.Form]::new()
-    $dialog.Text = 'Build prerequisites'
+    $dialog.Text = 'System check'
     $dialog.StartPosition = 'CenterParent'
     $dialog.FormBorderStyle = 'FixedDialog'
     $dialog.MaximizeBox = $false
@@ -931,14 +940,14 @@ function Show-PrerequisiteDialog {
     $heading.Font = [Drawing.Font]::new('Segoe UI Semibold', 18)
     $heading.ForeColor = $script:Theme.Text
     $heading.Location = [Drawing.Point]::new(22, 18)
-    $heading.Text = 'Required software'
+    $heading.Text = 'Build and launch health'
     $dialog.Controls.Add($heading)
 
     $explanation = [System.Windows.Forms.Label]::new()
     $explanation.Location = [Drawing.Point]::new(24, 57)
     $explanation.Size = [Drawing.Size]::new(715, 42)
     $explanation.ForeColor = $script:Theme.Muted
-    $explanation.Text = 'A complete build also builds the included dependencies. Install the software listed below first.'
+    $explanation.Text = 'Checks required software, tool compatibility, PATH ordering, restart state, and recent build or crash logs.'
     $dialog.Controls.Add($explanation)
 
     $prerequisiteList = [System.Windows.Forms.ListView]::new()
@@ -951,7 +960,7 @@ function Show-PrerequisiteDialog {
     $prerequisiteList.Font = [Drawing.Font]::new('Segoe UI', 9.5)
     $prerequisiteList.Anchor = 'Top,Bottom,Left,Right'
     [void]$prerequisiteList.Columns.Add('Status', 85)
-    [void]$prerequisiteList.Columns.Add('Requirement', 235)
+    [void]$prerequisiteList.Columns.Add('Check', 235)
     [void]$prerequisiteList.Columns.Add('Details', 385)
     $dialog.Controls.Add($prerequisiteList)
     Set-OrcaListViewStyle $prerequisiteList 'Requirements'
@@ -969,7 +978,7 @@ function Show-PrerequisiteDialog {
     $getButton = [System.Windows.Forms.Button]::new()
     $getButton.Location = [Drawing.Point]::new(455, 340)
     $getButton.Size = [Drawing.Size]::new(120, 32)
-    $getButton.Text = 'Get selected...'
+    $getButton.Text = 'Copy details'
     $getButton.Enabled = $false
     $getButton.Anchor = 'Bottom,Right'
     $dialog.Controls.Add($getButton)
@@ -993,6 +1002,9 @@ function Show-PrerequisiteDialog {
     $dialog.AcceptButton = $close
 
     $getPrerequisiteData = ${function:Get-OrcaPrerequisites}
+    $getDiagnosticData = ${function:Get-OrcaDiagnostics}
+    $formatDiagnosticReport = ${function:Format-OrcaDiagnosticReport}
+    $repoRoot = $script:RepoRoot
     $readyColor = $script:Theme.Success
     $attentionColor = $script:Theme.Warning
     $updatePrerequisiteList = {
@@ -1005,19 +1017,64 @@ function Show-PrerequisiteDialog {
             $row.Tag = $requirement
             [void]$prerequisiteList.Items.Add($row)
         }
+        $findings = @(& $getDiagnosticData -RepoRoot $repoRoot)
+        foreach ($finding in $findings) {
+            if ($finding.Code -eq 'SYSTEM-READY') { continue }
+            $row = [System.Windows.Forms.ListViewItem]::new($finding.Severity)
+            [void]$row.SubItems.Add($finding.Title)
+            [void]$row.SubItems.Add($finding.Recommendation)
+            $row.Tag = $finding
+            [void]$prerequisiteList.Items.Add($row)
+        }
         $missingCount = @($requirements | Where-Object { -not $_.Ready }).Count
-        $resultLabel.Text = if ($missingCount) { "$missingCount prerequisite(s) still need attention." } else { 'Ready for a complete source build.' }
-        $resultLabel.ForeColor = if ($missingCount) { $attentionColor } else { $readyColor }
+        $issueCount = @($findings | Where-Object { $_.Severity -in @('Warning', 'Error') }).Count
+        $resultLabel.Text = if ($missingCount -or $issueCount) {
+            "$missingCount missing prerequisite(s); $issueCount diagnostic issue(s)."
+        } else { 'No known build or launch issue was detected.' }
+        $resultLabel.ForeColor = if ($missingCount -or $issueCount) { $attentionColor } else { $readyColor }
         if ($prerequisiteList.Items.Count) { $prerequisiteList.Items[0].Selected = $true }
     }.GetNewClosure()
 
     $prerequisiteList.Add_SelectedIndexChanged(({
         $getButton.Enabled = $prerequisiteList.SelectedItems.Count -gt 0
+        if ($getButton.Enabled) {
+            $selected = $prerequisiteList.SelectedItems[0].Tag
+            $getButton.Text = if ($selected.Repair -eq 'NormalizeProcessPath') { 'Fix PATH' }
+                elseif ($selected.Repair -eq 'OpenVisualStudioInstaller') { 'Open installer' }
+                else { 'Copy details' }
+        }
     }).GetNewClosure())
     $prerequisiteList.Add_DoubleClick(({ $getButton.PerformClick() }).GetNewClosure())
     $getButton.Add_Click(({
         if ($prerequisiteList.SelectedItems.Count -eq 0) { return }
-        Start-Process $prerequisiteList.SelectedItems[0].Tag.HelpUrl
+        $selected = $prerequisiteList.SelectedItems[0].Tag
+        if ($selected.Repair -eq 'NormalizeProcessPath') {
+            if (Repair-OrcaProcessPath) {
+                $resultLabel.Text = 'PATH repaired for launcher-started builds.'
+                $resultLabel.ForeColor = $readyColor
+                & $updatePrerequisiteList
+            }
+        }
+        elseif ($selected.Repair -eq 'OpenVisualStudioInstaller') {
+            $answer = [System.Windows.Forms.MessageBox]::Show(
+                'Open Visual Studio Installer? No installation changes will be made automatically.',
+                'Open Visual Studio Installer', [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Question)
+            if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+                $vsPaths = Get-OrcaVisualStudioPaths
+                if ($vsPaths -and (Test-Path -LiteralPath $vsPaths.Installer)) {
+                    Start-Process -FilePath $vsPaths.Installer
+                }
+            }
+        }
+        elseif ($selected.PSObject.Properties['Evidence']) {
+            [System.Windows.Forms.Clipboard]::SetText((& $formatDiagnosticReport -Findings @($selected)))
+            $resultLabel.Text = 'Diagnostic details copied to the clipboard.'
+            $resultLabel.ForeColor = $readyColor
+        }
+        elseif ($selected.HelpUrl) {
+            Start-Process $selected.HelpUrl
+        }
     }).GetNewClosure())
     $refresh.Add_Click(({ & $updatePrerequisiteList }).GetNewClosure())
     $close.Add_Click(({ $dialog.Close() }).GetNewClosure())
@@ -1630,7 +1687,7 @@ Set-OrcaButtonStyle $newBuildButton 'Primary'
 $prerequisitesButton = [System.Windows.Forms.Button]::new()
 $prerequisitesButton.Size = [Drawing.Size]::new(136, 42)
 $prerequisitesButton.Margin = [System.Windows.Forms.Padding]::new(0, 2, 10, 2)
-$prerequisitesButton.Text = 'Check requirements'
+$prerequisitesButton.Text = 'System check'
 $primaryActions.Controls.Add($prerequisitesButton)
 Set-OrcaButtonStyle $prerequisitesButton 'Secondary'
 
@@ -1765,7 +1822,14 @@ function Start-SelectedTarget {
 function Start-LaunchTarget {
     param($Target)
     try {
-        Start-Process -FilePath $Target.Path -WorkingDirectory (Split-Path -Parent $Target.Path)
+        $launched = Start-Process -FilePath $Target.Path -WorkingDirectory (Split-Path -Parent $Target.Path) -PassThru
+        if ($launched.WaitForExit(2500) -and $launched.ExitCode -ne 0) {
+            $findings = @(Get-OrcaDiagnostics -RepoRoot $script:RepoRoot)
+            $summary = ($findings | Where-Object { $_.Severity -eq 'Error' } | Select-Object -First 1).Title
+            if (-not $summary) { $summary = "OrcaSlicer exited during startup with code $($launched.ExitCode)." }
+            Set-LauncherNotice $summary 'System check' { Show-PrerequisiteDialog }
+            return
+        }
         $settings.SetupComplete = $true
         $settings.LastTargetPath = $Target.Path
         $settings.AutoLaunchEnabled = $autoLaunchCheck.Checked
@@ -1959,7 +2023,10 @@ $buildTimer.Add_Tick({
             Set-LauncherNotice 'Build completed. Auto-launch is enabled for the next startup.'
         }
         else {
-            Set-LauncherNotice "Build stopped with exit code $exitCode." 'Open logs' { $logsButton.PerformClick() }
+            $findings = @(Get-OrcaDiagnostics -RepoRoot $script:RepoRoot)
+            $summary = ($findings | Where-Object { $_.Severity -eq 'Error' } | Select-Object -First 1).Title
+            if (-not $summary) { $summary = "Build stopped with exit code $exitCode." }
+            Set-LauncherNotice $summary 'System check' { Show-PrerequisiteDialog }
         }
     }
 })
@@ -1991,6 +2058,7 @@ $newBuildButton.Add_Click({
         return
     }
     try {
+        [void](Repair-OrcaProcessPath)
         $argumentText = @('-NoLogo', '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', $buildScript, '-NoPause') + $request.Arguments |
             ForEach-Object { Quote-ProcessArgument $_ }
         $startInfo = [Diagnostics.ProcessStartInfo]::new()

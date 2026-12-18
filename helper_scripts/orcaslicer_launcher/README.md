@@ -29,6 +29,7 @@ The PowerShell backend is also a deterministic console interface:
 .\helper_scripts\orcaslicer_launcher\launcher.ps1 -Command List -Json
 .\helper_scripts\orcaslicer_launcher\launcher.ps1 -Command Recommend -Json
 .\helper_scripts\orcaslicer_launcher\launcher.ps1 -Command Prerequisites -Json
+.\helper_scripts\orcaslicer_launcher\launcher.ps1 -Command Diagnose -Json
 
 # Build and launch
 .\helper_scripts\orcaslicer_launcher\launcher.ps1 -Command Build `
@@ -47,3 +48,20 @@ The PowerShell backend is also a deterministic console interface:
 
 `launcher-console.bat` exposes the same PowerShell parameters for `cmd.exe`. `run.ps1` and
 `run.bat` are compatibility helpers for launching a specific build configuration.
+
+## Troubleshooting
+
+**System check** validates more than tool presence. It compares the Visual Studio compiler and
+PDB components, detects pending restarts and unsafe CMake PATH ordering, and classifies recent
+build and OrcaSlicer crash logs. It also warns about low disk space, long Windows paths, running
+instances that can lock outputs, memory exhaustion, stale CMake generators, missing dependencies,
+failed downloads, missing submodules, and graphics or WebView2 startup failures. A failed build or
+an application that exits during startup links back to this view. Select a diagnostic row and use
+**Copy details** to capture its evidence and recommended next step.
+
+The launcher repairs PATH ordering only for the child build process. System-wide changes,
+generated-build cleanup, Visual Studio repair, restarts, and profile quarantine remain explicit
+user decisions. Profile guidance always calls for a backup before moving a malformed preset.
+
+Run the isolated diagnostic regression checks with:
+`powershell.exe -NoProfile -File helper_scripts/orcaslicer_launcher/test-diagnostics.ps1`.
